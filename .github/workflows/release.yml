@@ -12,7 +12,7 @@ env:
   # Single switch for the formal-release gate.
   # 0 = pre-formal only (v0.x.y). Set to 1 only when the maintainer explicitly
   # declares a formal release; from then on v1.0.0+ tags are accepted.
-  ALLOW_MAJOR: "0"
+  ALLOW_MAJOR: "1"
 
 jobs:
   release:

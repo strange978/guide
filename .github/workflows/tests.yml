@@ -35,6 +35,10 @@ jobs:
           python -B scripts/fetch_benchmarks.py --cache-only --task "fix the bug in the API endpoint" --explain --json
           python -B scripts/fetch_benchmarks.py --cache-only --compact --explain --json
           python -B scripts/fetch_benchmarks.py --cache-only --complexity high --preference balanced --query "m" --json
+          python -B scripts/discover_env.py --all --context --diff-summary --audit --compact --json
+          python -B scripts/discover_env.py --prefs --json
+          python -B scripts/fetch_benchmarks.py --cache-only --task "帮我整理Excel做季度汇报PPT" --explain --compact --json
+          python -B scripts/fetch_benchmarks.py --cache-only --task "refactor OAuth" --complexity high --budget low --current-model "m1" --session-depth deep --query "m1" --query "m2" --compact --json --cache-file tests/fixtures/smoke-cache.json
 
   windows:
     runs-on: windows-latest
@@ -61,3 +65,7 @@ jobs:
           python -B scripts/fetch_benchmarks.py --cache-only --task "fix the bug in the API endpoint" --explain --json | Out-Null
           python -B scripts/fetch_benchmarks.py --cache-only --compact --explain --json | Out-Null
           python -B scripts/fetch_benchmarks.py --cache-only --complexity high --preference balanced --query "m" --json | Out-Null
+          python -B scripts/discover_env.py --all --context --diff-summary --audit --compact --json | Out-Null
+          python -B scripts/discover_env.py --prefs --json | Out-Null
+          python -B scripts/fetch_benchmarks.py --cache-only --task "帮我整理Excel做季度汇报PPT" --explain --compact --json | Out-Null
+          python -B scripts/fetch_benchmarks.py --cache-only --task "refactor OAuth" --complexity high --budget low --current-model "m1" --session-depth deep --query "m1" --query "m2" --compact --json --cache-file tests/fixtures/smoke-cache.json | Out-Null

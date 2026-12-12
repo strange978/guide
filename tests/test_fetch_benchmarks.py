@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -477,6 +478,96 @@ class TestFetchBenchmarks(unittest.TestCase):
         self.assertEqual(unknown["task_domain"], "reasoning")
         self.assertEqual(unknown["confidence"], "low")
 
+    def test_infer_new_universal_domains_zh_and_en(self) -> None:
+        """Daily-life ideation, office, and decision tasks get precise domains."""
+        cases = [
+            # Required bilingual scenarios.
+            ("我完全没头绪，帮我找找短视频选题灵感", "ideation", "general"),
+            ("Brainstorm 3 creative campaign concepts for a new coffee brand", "ideation", "general"),
+            ("老板丢给我5个Excel表格和PDF，帮我整理成季度汇报PPT", "office_docs", "general"),
+            ("Clean up this CSV spreadsheet and build a quarterly PowerPoint deck", "office_docs", "general"),
+            ("拿到两个offer拿不定主意，帮我分析优缺点做个取舍", "decision", "general"),
+            ("Help me compare pros and cons and build a 3-month learning path", "decision", "general"),
+            # Broader colloquial coverage for the new keyword sets.
+            ("我对着空白页没思路，帮我出主意想几个活动点子", "ideation", "general"),
+            ("Pitch angle and content topic for my YouTube channel", "ideation", "general"),
+            ("帮我把周报和月报合并表格，整理数据", "office_docs", "general"),
+            ("Make meeting notes into a PowerPoint report deck", "office_docs", "general"),
+            ("比较两个 offer 的优缺点，怎么选", "decision", "general"),
+            ("Build a go-to-market roadmap and prioritize features", "decision", "general"),
+            ("Prepare a resume and invoice in Word doc", "office_docs", "general"),
+            ("Generate a short promo video and edit the cover image", "media", "general"),
+            # Existing technical/general regressions must not drift.
+            ("Fix the build script on Linux", "coding", "technical"),
+            ("重构项目里的认证刷新逻辑，解决并发竞态问题", "coding", "technical"),
+            ("Add a milestone report to README", "writing", "general"),
+        ]
+        for text, expected_domain, expected_audience in cases:
+            with self.subTest(text=text):
+                got = fetch_benchmarks.infer_task_domain(text)
+                self.assertEqual(got["task_domain"], expected_domain)
+                self.assertEqual(got["audience_hint"], expected_audience)
+
+        # A cross technical/general match is disclosed as hybrid.
+        mixed = fetch_benchmarks.infer_task_domain("write documentation for the API")
+        self.assertEqual(mixed["task_domain"], "writing")
+        self.assertEqual(mixed["audience_hint"], "hybrid")
+
+    def test_new_domains_query_cache_alignment(self) -> None:
+        """The three new profiles align AA metrics and LMArena categories."""
+        self.assertEqual(len(fetch_benchmarks.TASK_DOMAIN_PROFILES), 13)
+        self.assertTrue({"ideation", "office_docs", "decision"}.issubset(fetch_benchmarks.TASK_DOMAIN_PROFILES))
+        cache = {
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "artificial_analysis": {
+                "models": [
+                    {
+                        "name": "Model Allround",
+                        "slug": "model-allround",
+                        "evaluations": {
+                            "ifbench": 71.0,
+                            "artificial_analysis_intelligence_index": 80.0,
+                            "long_context": 60.0,
+                            "gpqa": 55.0,
+                            "hle": 40.0,
+                        },
+                    }
+                ]
+            },
+            "lmarena": {
+                "leaderboards": {
+                    "document": [{"rank": 1, "model": "model-allround", "score": 1480.0}],
+                    "text": [{"rank": 2, "model": "model-allround", "score": 1490.0}],
+                    "search": [{"rank": 3, "model": "model-allround", "score": 1470.0}],
+                }
+            },
+        }
+
+        ideation = fetch_benchmarks.query_cache(cache, task_domain="ideation")
+        self.assertEqual(ideation["aa_primary_metric"], "ifbench")
+        self.assertEqual(ideation["aa_metric_match"], "exact")
+        self.assertEqual(ideation["lmarena_matched_category"], "text")
+        self.assertEqual(ideation["lmarena_category_match"], "exact")
+
+        office = fetch_benchmarks.query_cache(cache, task_domain="office_docs")
+        self.assertEqual(office["aa_primary_metric"], "ifbench")
+        self.assertEqual(office["aa_metric_match"], "exact")
+        # document is preferred over text when available.
+        self.assertEqual(office["lmarena_matched_category"], "document")
+        self.assertEqual(office["lmarena_category_match"], "exact")
+
+        # Without a document board, office_docs falls through to text (still exact).
+        del cache["lmarena"]["leaderboards"]["document"]
+        office_text = fetch_benchmarks.query_cache(cache, task_domain="office_docs")
+        self.assertEqual(office_text["lmarena_matched_category"], "text")
+        self.assertEqual(office_text["lmarena_category_match"], "exact")
+
+        decision = fetch_benchmarks.query_cache(cache, task_domain="decision")
+        self.assertEqual(decision["aa_primary_metric"], "artificial_analysis_intelligence_index")
+        self.assertEqual(decision["aa_metric_match"], "exact")
+        self.assertEqual(decision["lmarena_matched_category"], "text")
+        self.assertEqual(decision["lmarena_category_match"], "exact")
+
     def test_explain_chain_documents_fallbacks(self) -> None:
         cache = {
             "fetched_at": datetime.now(timezone.utc).isoformat(),
@@ -859,6 +950,406 @@ class TestFetchBenchmarks(unittest.TestCase):
             out = json.loads(buf.getvalue())
             self.assertTrue(any("no Artificial Analysis evaluation keys" in line for line in out["explanation"]))
             self.assertEqual(out["results"]["aa_available_evaluation_key_count"], 0)
+
+
+    def test_public_coding_fallback_when_aa_unavailable(self) -> None:
+        """No AA key: coding tasks rank on SWE-bench Verified; AA still wins when present."""
+        public_block = {
+            "status": "ok",
+            "source_url": "https://example.test/swe-bench.json",
+            "suite": "swe_bench_verified",
+            "models": [
+                {"model": "Claude Opus 4.6", "score": 76.4, "rank": 1, "suite": "swe_bench_verified"},
+                {"model": "GPT-6.1", "score": 70.0, "rank": 2, "suite": "swe_bench_verified"},
+            ],
+            "error": None,
+        }
+        candidates = [
+            {"id": "claude-opus-4-6", "display_name": "Claude Opus 4.6"},
+            {"id": "gpt-6.1", "display_name": "GPT-6.1"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            calls: list[str] = []
+
+            def fake_lm(url: str, headers=None, timeout=15):  # type: ignore[no-untyped-def]
+                calls.append(url)
+                return {"models": [{"rank": 2, "model": "GPT-6.1", "score": 1490.0}]}
+
+            with mock.patch.dict("os.environ", {"ARTIFICIAL_ANALYSIS_API_KEY": ""}):
+                with mock.patch.object(fetch_benchmarks, "fetch_public_coding_benchmarks", return_value=dict(public_block)):
+                    with mock.patch.object(fetch_benchmarks, "_http_get_json", side_effect=fake_lm):
+                        res = fetch_benchmarks.run_fetch(
+                            home=Path(tmp),
+                            task_domain="coding",
+                            categories=["code"],
+                            candidates=candidates,
+                            recommend=True,
+                        )
+            self.assertEqual(res["sources"]["public_coding"]["status"], "ok")
+            self.assertIn("public_coding", res["source_freshness"])
+            self.assertEqual(res["recommendation"]["basis"], "public_coding_fallback")
+            self.assertEqual(res["recommendation"]["primary"]["id"], "claude-opus-4-6")
+            self.assertEqual(
+                res["recommendation"]["primary"]["public_coding"],
+                {"suite": "swe_bench_verified", "score": 76.4, "rank": 1},
+            )
+            self.assertTrue(any("basis=public_coding_fallback" in line for line in res["recommendation"]["audit_trail"]))
+
+        aa_cache = {
+            "artificial_analysis": {
+                "models": [
+                    {"name": "Claude Opus 4.6", "slug": "claude-opus-4-6", "evaluations": {"coding": 88.0}},
+                    {"name": "GPT-6.1", "slug": "gpt-6.1", "evaluations": {"coding": 80.0}},
+                ]
+            },
+            "lmarena": {"leaderboards": {}},
+            "public_coding": public_block,
+        }
+        aa_rec = fetch_benchmarks.recommend_models(aa_cache, candidates=candidates, task_domain="coding", complexity="high")
+        self.assertEqual(aa_rec["basis"], "aa_primary")
+        self.assertEqual(aa_rec["primary"]["id"], "claude-opus-4-6")
+        self.assertEqual(aa_rec["primary"]["public_coding"]["score"], 76.4)
+
+    def test_public_coding_fetcher_parses_swe_bench_and_livebench(self) -> None:
+        swe_payload = {
+            "leaderboards": [
+                {
+                    "name": "Verified",
+                    "results": [
+                        {"name": "Agent X", "model_display": "Claude Opus 4.6", "resolved": 76.4},
+                        {"name": "Agent Y", "model_display": "GPT-6.1", "resolved": 70.0},
+                    ],
+                }
+            ]
+        }
+        with mock.patch.object(fetch_benchmarks, "_http_get_json", return_value=swe_payload):
+            res = fetch_benchmarks.fetch_public_coding_benchmarks()
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["suite"], "swe_bench_verified")
+        self.assertEqual(res["models"][0]["model"], "Claude Opus 4.6")
+        self.assertEqual(res["models"][0]["rank"], 1)
+
+        csv_rows = fetch_benchmarks._parse_livebench_payload({
+            "_raw_text": "model,coding,reasoning\nclaude-opus-4-6,77.9,91.7\ngpt-6.1,74.2,88.0\n"
+        })
+        self.assertEqual(csv_rows[0]["suite"], "livebench_coding")
+        self.assertEqual(csv_rows[0]["model"], "claude-opus-4-6")
+        self.assertEqual(csv_rows[0]["score"], 77.9)
+        self.assertEqual(csv_rows[0]["rank"], 1)
+
+    def test_recommend_models_budget_and_quota_tight(self) -> None:
+        cache = {
+            "artificial_analysis": {
+                "models": [
+                    {"name": "Expensive Smart", "slug": "expensive-smart", "evaluations": {"coding": 92.0}, "pricing": {"price_1m_blended_3_to_1": 15.0}},
+                    {"name": "Cheap Good", "slug": "cheap-good", "evaluations": {"coding": 90.0}, "pricing": {"price_1m_blended_3_to_1": 0.5}},
+                    {"name": "Quota Mid", "slug": "quota-mid", "evaluations": {"coding": 95.0}, "pricing": {"price_1m_blended_3_to_1": 0.6}},
+                ]
+            },
+            "lmarena": {"leaderboards": {}},
+        }
+        candidates = [
+            {"id": "expensive-smart", "display_name": "Expensive Smart"},
+            {"id": "cheap-good", "display_name": "Cheap Good", "cost_tier": "low"},
+            {"id": "quota-mid", "display_name": "Quota Mid", "cost_tier": "low", "quota_tight": True},
+        ]
+        low = fetch_benchmarks.recommend_models(
+            cache, candidates=candidates, task_domain="coding", complexity="high", budget="low"
+        )
+        # Expensive Smart is more capable, but Cheap Good is qualified, low-cost and not quota-tight.
+        self.assertEqual(low["primary"]["id"], "cheap-good")
+        self.assertEqual(low["primary"]["cost_tier"], "low")
+        self.assertTrue(any(line.startswith("budget=low:") for line in low["audit_trail"]))
+
+        unlimited = fetch_benchmarks.recommend_models(
+            cache, candidates=candidates, task_domain="coding", complexity="high", budget="unlimited"
+        )
+        self.assertEqual(unlimited["primary"]["id"], "quota-mid")
+        self.assertTrue(any(line.startswith("budget=unlimited:") for line in unlimited["audit_trail"]))
+
+        # Balanced quota guard: a quota_tight model that only wins on speed is demoted when capability is within 5%.
+        quota_cache = {
+            "artificial_analysis": {
+                "models": [
+                    {"name": "Tight Fast", "slug": "tight-fast", "evaluations": {"coding": 90.0}, "performance_v3": {"median_output_tokens_per_second": 200.0}},
+                    {"name": "Stable", "slug": "stable", "evaluations": {"coding": 87.0}, "performance_v3": {"median_output_tokens_per_second": 100.0}},
+                ]
+            },
+            "lmarena": {"leaderboards": {}},
+        }
+        quota_candidates = [
+            {"id": "tight-fast", "display_name": "Tight Fast", "quota_tight": True},
+            {"id": "stable", "display_name": "Stable"},
+        ]
+        balanced = fetch_benchmarks.recommend_models(
+            quota_cache, candidates=quota_candidates, task_domain="coding", complexity="medium", budget="balanced"
+        )
+        self.assertEqual(balanced["primary"]["id"], "stable")
+        self.assertTrue(any("quota guard" in line for line in balanced["audit_trail"]))
+
+    def test_leaderboard_query_cli_never_emits_switch(self) -> None:
+        """The CLI repro: neither a bare leaderboard nor --query may print an action."""
+        import contextlib
+        import io
+
+        smoke = REPO_ROOT / "tests" / "fixtures" / "smoke-cache.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            for extra in ((), ("--query", "m1", "--query", "m2")):
+                with self.subTest(extra=extra):
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        code = fetch_benchmarks.main([
+                            "--home", str(home), "--cache-only",
+                            "--cache-file", str(smoke), "--current-model", "m1",
+                            "--explain", "--json", *extra,
+                        ])
+                    self.assertEqual(code, 0, err.getvalue())
+                    payload = json.loads(out.getvalue())
+                    self.assertIsNone(payload["recommendation"]["switch_decision"])
+                    joined = "\n".join(payload["explanation"])
+                    self.assertNotIn("action=switch", joined)
+                    self.assertNotIn("action=stay", joined)
+                    self.assertNotIn("action=confirm", joined)
+                    # The disclaimer itself may mention "switch"; the action must not.
+                    self.assertIn("leaderboard lookup", joined)
+
+    def test_recommend_models_stay_vs_switch(self) -> None:
+        cache = {
+            "artificial_analysis": {
+                "models": [
+                    {"name": "Strong", "slug": "strong", "evaluations": {"coding": 90.0}},
+                    {"name": "Current", "slug": "current", "evaluations": {"coding": 85.0}},
+                    {"name": "Low", "slug": "low", "evaluations": {"coding": 75.0}},
+                    {"name": "Almost", "slug": "almost", "evaluations": {"coding": 79.0}},
+                ]
+            },
+            "lmarena": {"leaderboards": {}},
+        }
+        candidates = [
+            {"id": "strong", "display_name": "Strong"},
+            {"id": "current", "display_name": "Current"},
+            {"id": "low", "display_name": "Low"},
+            {"id": "almost", "display_name": "Almost"},
+        ]
+
+        deep_5 = fetch_benchmarks.recommend_models(
+            cache, candidates=candidates, task_domain="coding", complexity="high",
+            current_model="current", session_depth="deep",
+        )
+        self.assertEqual(deep_5["switch_decision"]["action"], "stay")
+        self.assertAlmostEqual(deep_5["switch_decision"]["gain_pct"], 5.88)
+
+        deep_20 = fetch_benchmarks.recommend_models(
+            cache, candidates=candidates, task_domain="coding", complexity="high",
+            current_model="low", session_depth="deep",
+        )
+        self.assertEqual(deep_20["switch_decision"]["action"], "switch")
+        self.assertGreater(deep_20["switch_decision"]["gain_pct"], 15.0)
+
+        below_floor = fetch_benchmarks.recommend_models(
+            cache, candidates=candidates, task_domain="coding", complexity="high",
+            current_model="almost", session_depth="deep",
+        )
+        self.assertEqual(below_floor["switch_decision"]["action"], "switch")
+        self.assertAlmostEqual(below_floor["switch_decision"]["gain_pct"], 13.92)
+        self.assertIn("quality floor", below_floor["switch_decision"]["reason"])
+        self.assertNotIn("meeting the 15.0% threshold", below_floor["switch_decision"]["reason"])
+
+        fresh = fetch_benchmarks.recommend_models(
+            cache, candidates=candidates, task_domain="coding", complexity="high",
+            current_model="current", session_depth="fresh",
+        )
+        self.assertEqual(fresh["switch_decision"]["action"], "switch")
+
+        moderate = fetch_benchmarks.recommend_models(
+            cache, candidates=candidates, task_domain="coding", complexity="high",
+            current_model="current", session_depth="moderate",
+        )
+        self.assertEqual(moderate["switch_decision"]["action"], "stay")
+
+        same = fetch_benchmarks.recommend_models(
+            cache, candidates=candidates, task_domain="coding", complexity="high",
+            current_model="strong", session_depth="deep",
+        )
+        self.assertEqual(same["switch_decision"]["action"], "stay")
+        self.assertEqual(same["switch_decision"]["gain_pct"], 0.0)
+        self.assertEqual(same["switch_decision"]["reason"], "Current model already matches the top recommendation.")
+
+    def test_public_coding_failure_negative_cache_expires_in_one_hour(self) -> None:
+        """Failed public fetches are retried after 1h, not after the full public TTL."""
+        baseline = datetime.now(timezone.utc)
+        public_ok = {
+            "status": "ok",
+            "source_url": "mock://swe",
+            "suite": "swe_bench_verified",
+            "models": [{"model": "Claude Opus 4.6", "score": 76.4, "rank": 1, "suite": "swe_bench_verified"}],
+            "error": None,
+        }
+        cases = [
+            (timedelta(minutes=30), False),
+            (timedelta(hours=2), True),
+            (timedelta(hours=12), True),
+            (timedelta(hours=30), True),
+            (timedelta(hours=47), True),
+        ]
+        for age, should_refetch in cases:
+            with self.subTest(age=age, should_refetch=should_refetch):
+                with tempfile.TemporaryDirectory() as tmp:
+                    home = Path(tmp)
+                    cache_file = home / ".agents" / "guide" / "leaderboard-cache.json"
+                    now = datetime.now(timezone.utc)
+                    fetch_benchmarks.save_cache(cache_file, {
+                        "fetched_at": now.isoformat(),
+                        "artificial_analysis": {"status": "skipped_no_api_key", "models": []},
+                        "lmarena": {
+                            "fetched_at": now.isoformat(),
+                            "category_fetched_at": {"code": now.isoformat()},
+                            "leaderboards": {"code": [{"rank": 1, "model": "Claude Opus 4.6", "score": 1500}]},
+                        },
+                        "public_coding": {
+                            "status": "error",
+                            "source_url": None,
+                            "suite": None,
+                            "models": [],
+                            "error": "offline",
+                            "fetched_at": (baseline - age).isoformat(),
+                        },
+                    })
+                    with mock.patch.dict("os.environ", {"ARTIFICIAL_ANALYSIS_API_KEY": ""}):
+                        with mock.patch.object(fetch_benchmarks, "fetch_public_coding_benchmarks", return_value=dict(public_ok)) as public_mock:
+                            with mock.patch.object(fetch_benchmarks, "_http_get_json", side_effect=AssertionError("no network")):
+                                res = fetch_benchmarks.run_fetch(
+                                    home=home,
+                                    task_domain="coding",
+                                    categories=["code"],
+                                    queries=["Claude Opus 4.6"],
+                                    recommend=True,
+                                )
+                    self.assertEqual(public_mock.call_count, 1 if should_refetch else 0)
+                    self.assertEqual(res["sources"]["public_coding"]["status"], "ok" if should_refetch else "cache_hit")
+                    if should_refetch:
+                        self.assertEqual(res["source_freshness"]["public_coding"]["ttl_hours"], 48.0)
+                    else:
+                        self.assertEqual(res["source_freshness"]["public_coding"]["ttl_hours"], 1.0)
+
+    def test_explain_step_numbers_are_contiguous(self) -> None:
+        """Step numbers stay 1..N whether or not a public_coding block is present."""
+        def step_numbers(lines: list[str]) -> list[int]:
+            numbers: list[int] = []
+            for line in lines:
+                match = re.match(r"^(\d+)\.", line)
+                if match:
+                    numbers.append(int(match.group(1)))
+            return numbers
+
+        base_result = {
+            "cache_state": "fresh",
+            "results": {
+                "task_domain": "coding",
+                "aa_primary_metric": None,
+                "aa_metric_match": "unranked",
+                "aa_metric_origin": "none",
+                "lmarena_matched_category": "code",
+                "lmarena_category_match": "exact",
+                "aa_available_evaluation_keys": [],
+                "aa_retired_metrics": [],
+            },
+            "sources": {
+                "artificial_analysis": {"status": "skipped_no_api_key"},
+                "lmarena": {"status": "ok"},
+            },
+            "source_freshness": {
+                "artificial_analysis": {"age_hours": None, "ttl_hours": 48.0},
+                "lmarena": {"age_hours": 0.0, "ttl_hours": 48.0},
+            },
+            "recommendation": {
+                "budget": "low",
+                "audit_trail": ["budget=low", "budget=low: test reason"],
+                "switch_decision": {"action": "stay", "gain_pct": 0.0, "reason": "test"},
+            },
+        }
+        without_public = fetch_benchmarks.build_explanation(base_result, None)
+        self.assertEqual(step_numbers(without_public), [1, 2, 3, 4, 5, 6])
+
+        with_public = json.loads(json.dumps(base_result))
+        with_public["sources"]["public_coding"] = {
+            "status": "ok",
+            "suite": "swe_bench_verified",
+            "source_url": "mock://swe",
+            "models": 1,
+        }
+        with_public["source_freshness"]["public_coding"] = {
+            "age_hours": 0.0,
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+            "ttl_hours": 48.0,
+            "status": "ok",
+            "suite": "swe_bench_verified",
+            "models": 1,
+        }
+        lines = fetch_benchmarks.build_explanation(with_public, None)
+        self.assertEqual(step_numbers(lines), [1, 2, 3, 4, 5, 6, 7])
+        self.assertTrue(any("agent scaffold" in line for line in lines))
+
+    def test_public_coding_duplicate_model_uses_median(self) -> None:
+        """Same model with several scaffold results gets the median score, not the best one."""
+        payload = {
+            "leaderboards": [
+                {
+                    "name": "Verified",
+                    "results": [
+                        {"model_display": "Claude Sonnet 4", "resolved": 57.0},
+                        {"model_display": "Claude Sonnet 4", "resolved": 74.8},
+                        {"model_display": "Claude Sonnet 4", "resolved": 70.0},
+                        {"model_display": "GPT-6.1", "resolved": 65.0},
+                    ],
+                }
+            ]
+        }
+        rows = fetch_benchmarks._parse_swe_bench_payload(payload)
+        by_model = {row["model"]: row for row in rows}
+        self.assertEqual(by_model["Claude Sonnet 4"]["score"], 70.0)
+        self.assertEqual(by_model["Claude Sonnet 4"]["rank"], 1)
+        self.assertEqual(by_model["GPT-6.1"]["score"], 65.0)
+
+        even_rows = fetch_benchmarks._normalize_public_coding_rows(
+            [{"model": "X", "score": 60.0}, {"model": "X", "score": 70.0}],
+            "swe_bench_verified",
+        )
+        self.assertEqual(even_rows[0]["score"], 65.0)
+
+    def test_recommend_models_user_experience_notes(self) -> None:
+        cache = {
+            "artificial_analysis": {
+                "models": [
+                    {"name": "Claude Opus 4.6", "slug": "claude-opus-4-6", "evaluations": {"coding": 88.0}},
+                    {"name": "GPT-6.1", "slug": "gpt-6.1", "evaluations": {"coding": 80.0}},
+                ]
+            },
+            "lmarena": {"leaderboards": {}},
+        }
+        candidates = [
+            {"id": "claude-opus-4-6", "display_name": "Claude Opus 4.6"},
+            {"id": "gpt-6.1", "display_name": "GPT-6.1"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            prefs = Path(tmp) / "preferences.json"
+            prefs.write_text(json.dumps({
+                "model_notes": [
+                    {"model": "Claude Opus 4.6", "domain": "coding", "sentiment": "positive", "note": "Very reliable on refactors"},
+                    {"model": "Some Other Model", "domain": "coding", "sentiment": "neutral", "note": "unrelated"},
+                ]
+            }), encoding="utf-8")
+            rec = fetch_benchmarks.recommend_models(
+                cache, candidates=candidates, task_domain="coding", complexity="high", prefs_file=prefs
+            )
+        self.assertEqual(len(rec["user_experience_notes"]), 1)
+        self.assertEqual(rec["user_experience_notes"][0]["model"], "Claude Opus 4.6")
+        self.assertEqual(rec["user_experience_notes"][0]["matched_candidate"], "claude-opus-4-6")
+        self.assertEqual(rec["user_experience_notes"][0]["note"], "Very reliable on refactors")
+        # Experience notes are disclosure-only: the objective score is untouched.
+        self.assertEqual(rec["primary"]["capability_score"], 88.0)
 
 
 if __name__ == "__main__":

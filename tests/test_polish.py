@@ -1,4 +1,6 @@
 """Offline regression matrix for the approved first-principles polish."""
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -10,8 +12,10 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'scripts'))
+sys.path.insert(0, str(ROOT / 'tests'))
 import discover_env as de
 import fetch_benchmarks as fb
+from isolated_fs import make_workspace
 
 
 class DiscoveryPolish(unittest.TestCase):
@@ -67,20 +71,50 @@ class DiscoveryPolish(unittest.TestCase):
             self.assertTrue(got['profile_is_template']); self.assertEqual(got['models'], [])
 
     def test_template_edit(self):
+        # Editing one entry of a template must not confirm the *other* host's
+        # untouched example: the edited entry is usable, the example is not, and
+        # an unconfirmed profile never claims `complete`.
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); p=de.write_starter_profile(root); data=json.loads(p.read_text())
             data['agents']['antigravity'][0]['id']='confirmed'; p.write_text(json.dumps(data))
+            edited=de.discover_models('antigravity', root)
+            self.assertTrue(edited['profile_is_template'])
+            self.assertEqual(edited['models'], [])
+            self.assertEqual([m['id'] for m in edited['unconfirmed_profile_models']], ['confirmed'])
+            self.assertNotEqual(edited['coverage'], 'complete')
+            other=de.discover_models('claude_code', root)
+            self.assertEqual(other['models'], [])
+            self.assertNotEqual(other['coverage'], 'complete')
+            # Confirming the whole file is the explicit opt-in that makes it complete.
+            de.confirm_profile(root)
             self.assertEqual(de.discover_models('antigravity', root)['coverage'], 'complete')
 
     def test_init_profile(self):
+        # Entry-point CLI coverage lives in test_docs_contract's real subprocess
+        # smoke run; this test exercises the same main() path in-process twice so
+        # the full suite does not pay for two extra interpreter starts.
         with tempfile.TemporaryDirectory() as tmp:
-            for expected in (True, False):
-                proc=subprocess.run([sys.executable,'-B',str(ROOT/'scripts/discover_env.py'),'--home',tmp,'--init-profile','--json'],capture_output=True)
-                self.assertEqual(proc.returncode,0,proc.stderr); self.assertEqual(json.loads(proc.stdout)['created'],expected)
+            root = Path(tmp)
+            home = root / "home"
+            workspace = make_workspace(root)
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = de.main(['--home', str(home), '--cwd', str(workspace), '--init-profile', '--json'])
+            self.assertEqual(code, 0); self.assertTrue(json.loads(out.getvalue())['created'])
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = de.main(['--home', str(home), '--cwd', str(workspace), '--init-profile', '--json'])
+            self.assertEqual(code, 0)
+            self.assertFalse(json.loads(out.getvalue())['created'])
 
     def test_toml_comments(self):
         with mock.patch.object(de, 'tomllib', None):
-            self.assertEqual(de._parse_simple_toml('model = "a#b" # comment\n'), {'model':'a#b'})
+            warnings = []
+            self.assertEqual(
+                de._parse_simple_toml('model = "a#b" # comment\n', warnings, Path('config.toml')),
+                {'model': 'a#b'},
+            )
+            self.assertEqual(warnings, [])
 
     def test_self_name(self):
         self.assertTrue(de._classify_skill({'name':'Guide'},'x','global',Path('x/SKILL.md'),'unknown')['is_self'])

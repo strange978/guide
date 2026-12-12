@@ -2,41 +2,86 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-装了一堆 Skill，面对十几个模型和不同思考深度，每次开工前总纠结该选哪个、提示词怎么写？直接叫 `/guide`——它会基于你当前环境里**真正可用**的技能与模型，帮你挑出最佳组合，并生成一段贴合项目的精准提示词，复制就能开干。
+不管你是写代码、做 PPT / 表格、写文案、做调研，还是脑子一片空白完全没思路；也不管你用的是哪个 Agent 工具——只要有纠结、卡顿，或者想把效果拉满，直接跟 `/guide` 像聊天一样随便说就行。它会从你真正拥有的技能里挑出最合适的那个，把模型和思考深度配到位，最后递给你一段复制就能用的精准指令。
 
-## 核心能力
+**零配置开箱即用，说人话就能交互。** 不需要 API Key，不需要配置文件，也不需要提前录入模型列表。`guide` 有什么用什么，绝不会因为缺配置把你卡在半路。
 
-- **找对 Skill（连隐藏的手动技能也不漏）**：Agent 的系统提示词通常会隐藏 `disable-model-invocation: true` 的手动技能。`guide` 直接扫描工作区和当前 Agent 的技能目录，确保 `/implement`、`/grill-me` 这类高价值手动 Skill 不会被漏掉。
-- **选对模型与推理等级（零幻觉，有据可依）**：探测当前 Agent 真实可用的模型与推理等级（绝不凭空编造你没有的模型），再以 **Artificial Analysis** 专项榜单为主、**LMArena** 细分榜单为辅，为你权衡出最佳的 **效果 × 效率** 组合。
-- **生成可直接开干的精准 Prompt**：轻量扫描项目上下文（`AGENTS.md`、项目清单、目录结构），结合目标 Skill 的规范与选定的推理等级（`low` / `medium` / `high` / `xhigh` / `max`）输出可直接复制执行的提示词。
-- **零第三方依赖**：纯 Python 3.10+ 标准库实现，在受限终端沙箱下也内置了完整的 Agent 工具回退方案。
+## 六个最日常的使用场景
+
+1. **空白页、没灵感、不知从哪下手。** 脑子里的想法很模糊、手边一堆文件，或者干脆什么都没有。`guide` 会直接给你三个具体方向并标明推荐，你回个数字就行，一两句话就能把模糊念头变成一个真正能开工的计划——绝不甩问卷审问。
+2. **准备开工，纠结用哪个技能、模型或思考深度。** 它会先看清你机器上实际装了什么、能用什么，选出最省力的打法，并直说当前模型够不够用、到底值不值得换。
+3. **AI 开始兜圈子、越改越乱。** 死循环、忘掉前面的要求、“怎么越聊越笨”、上下文快满了。它会诊断卡住的真正原因，给你一个止损动作和一段干净的重启指令。
+4. **换模型、开新窗口，或者把活交给另一个 Agent。** 它会把进度打包成一张紧凑的接力清单：哪些已经做完并验证过、哪些约束不能碰、哪些弯路别再走、下一步具体做什么。
+5. **“做完了”但总觉得还差点意思。** 它会对照最初的目标逐项验收，指出真正的缺口，再给 2–3 个高杠杆升级建议——去掉 AI 味，把上限拉高。
+6. **工具用起来乱糟糟，或者想让它记住你的习惯。** 它会体检已安装的技能（包括藏起来的手动技能）、发现抢触发的冲突和过大的规则文件、只列出 MCP 工具名称（绝不打开凭据文件，也绝不展示任何配置值），还能用一句话记住你的模型和偏好。
 
 ## 实战示例
+
+### 1. 办公场景：一摞文件，完全没头绪
 
 **你输入：**
 
 ```text
-/guide 重构项目里的 OAuth 令牌刷新逻辑，修复并发竞争 Bug，同时保持现有会话兼容。
+/guide 老板丢给我 5 个 Excel 和 3 个 PDF，让我明天交一份季度汇报 PPT，我完全没头绪
 ```
 
-**`guide` 输出：**
+**`guide` 回复：**
 
-> **1. 推荐 Skill**
-> `/diagnosing-bugs`（先定位并发竞争根因）→ `/tdd` *（手动技能）* 用测试驱动完成修复。
+> 你大概想要下面三种方向里的一个：
 >
-> **2. 推荐模型与推理等级**
-> `Claude Opus 4.6` · `high` 推理等级 *（从你当前可用模型中选出，`balanced` 模式）*
+> 1. **稳妥速成版（推荐）**——一版干净的 10 页季度汇报：先讲结论，再摆数据，明天直接能上场。
+> 2. **眼前一亮差异化版**——整场汇报围绕“三个意外发现”展开，让老板记住重点。
+> 3. **最小试水版**——先做 1 页核心结论加 1 张图表，确认方向后再展开整套。
 >
-> **3. 榜单依据**
-> 在你的可用模型中，Artificial Analysis 编程与推理评测排名领先且输出速度稳健，LMArena `code` 榜交叉印证；`high` 档足以覆盖跨文件并发修复，又无需承担 `max` 档的额外等待开销。
+> 回个数字就行——也可以说“第 2 个，但再轻一点”，我来调整。
 >
-> **4. 可直接复制的提示词**
+> 选定后我会顺手给你：该用的技能、该选的模型和思考深度，以及一段复制就能开工的指令。
+
+### 2. 编程救场：改到深夜，越改越乱
+
+**你输入：**
+
+```text
+/guide 登录接口的 bug 改了一晚上，越改越乱，现在测试也挂了，这个对话也快满了
+```
+
+**`guide` 回复：**
+
+> 这不是“再打一个补丁”的问题，而是**盲目打补丁 + 上下文腐烂**：没人先停下来找根因，会话拖得越长，真正有用的事实被埋得越深。
+>
+> **止损动作：**先冻结改动，不要在这个会话里继续。我把已经确认正确的信息、走过的死胡同和下一步唯一动作打包成了一段重启指令——粘贴到一个新会话就行：
+>
 > ```text
-> /tdd 重构 `src/auth/` 下的 OAuth 令牌刷新流程，修复并发刷新竞争问题：
-> 1. 先编写一个失败的并发测试，复现两个过期请求同时触发重复刷新的场景；
-> 2. 为令牌刷新引入 single-flight / 互斥协调机制，同时保持现有会话 Cookie 与 Refresh Token 兼容性不变；
-> 3. 运行认证模块测试集，确认既有会话行为无回归。
+> Goal: 让并发登录测试通过，且不改变现有登录行为。
+> Confirmed correct: `tests/test_auth.py::test_login_concurrent` 能稳定复现失败；`src/auth/session.py` 的会话写入顺序确实乱了。
+> Dead ends (do NOT retry): 给 refresh 加锁没用；重试整个请求只会掩盖竞争。
+> Hard boundaries: 不改数据库 schema；不删除任何现有测试。
+> Next single action: 在最小复现里打印两次并发写入的时序，确认覆盖发生在哪一步。
 > ```
+>
+> 新会话用 `high` 推理档就够；如果当前模型你用得顺手，就别折腾——没必要为榜单上的一两分换来换去。
+
+### 3. 给“AI 味”很重的稿子做验收和精修
+
+**你输入：**
+
+```text
+/guide 这份产品介绍 AI 味太重了，帮我验收一下，顺便改得像人写的
+```
+
+**`guide` 回复：**
+
+> 验收：6 项要求里 4 项通过。两个缺口——目标读者一直没写清楚，另外有三处结论没有任何证据支撑。
+>
+> 它之所以读起来像模板：每句都是抽象判断，没有一个具体场景，而且句子长度全都一样。
+>
+> 三个最值得改的地方：
+>
+> 1. 开头换成一位真实客户会认出的具体时刻。
+> 2. 每个卖点后面补一个数字或一句客户原话。
+> 3. 删掉“在当今快速发展的时代”“值得一提的是”这类填充句。
+>
+> 想要那段能直接复制的精修指令？跟我说一声就行。
 
 ## 快速安装
 
@@ -64,76 +109,93 @@ git clone https://github.com/strange978/guide.git ~/.agents/skills/guide
 | **Cursor** | `~/.cursor/skills/guide` | `.cursor/skills/guide` |
 | **Antigravity** | `~/.agents/skills/guide` 或 `~/.gemini/skills/guide` | `.agents/skills/guide` |
 | **Gemini CLI** | `~/.gemini/skills/guide` | `.gemini/skills/guide` |
+| **OpenCode** | `~/.config/opencode/skills/guide` 或 `~/.opencode/skills/guide` | `.opencode/skills/guide` |
+| **Windsurf** | `~/.codeium/windsurf/skills/guide` 或 `~/.windsurf/skills/guide` | `.windsurf/skills/guide` |
+| **Cline / Roo Code** | `~/.cline/skills/guide` 或 `~/.roo/skills/guide` | `.cline/skills/guide` 或 `.roo/skills/guide` |
+| **GitHub Copilot CLI** | `~/.copilot/skills/guide` | `.github/skills/guide` |
+| **任意其他 Agent** | `~/.agents/skills/guide` | `.agents/skills/guide` |
 
 ## 日常用法
 
-在任意支持的 Agent 中，用斜杠命令或自然语言触发均可：
+直接说人话就行，斜杠命令只是可选项——任何支持的 Agent 都能用自然语言触发：
 
 ```text
 /guide 给 webhook 接口加上限流保护，并确保重试请求具备幂等性。
 ```
 
-也可以直接提问：
-> 「帮我看看这个任务用哪个 skill、哪个模型和推理等级最合适，顺便写出提示词。」
+也可以直接说：
+
+> 「帮我看看这个任务用哪个技能、哪个模型和思考深度最合适，顺便把提示词写出来。」
 
 ### 偏好模式
 
-- **`balanced`（默认）**：综合 **效果 × 效率** 的均衡推荐。
-- **`quality`**：极致质量优先，适合高难度、核心架构或高风险改动。
-- **`fast`**：极速低延迟优先，适合小改动、快速排查与高频迭代。
+- **`balanced`（默认）**——效果与效率的最佳平衡。
+- **`quality`**——极致质量优先，适合高难度、高风险或架构级任务。
+- **`fast`**——极速低延迟优先，适合小改动、快速排查和高频迭代。
 
 需要切换时，在提问里顺手带上 `quality` 或 `fast` 即可。
 
-## 可选增强配置
+## 为什么它永远不会卡住你
 
-**不配置也能直接开箱使用。** 以下两项可选配置只是为了让模型匹配更精准、榜单更新更顺畅。
+- **没有 API Key？** 自动回退到免 Key 公共编程基准、LMArena 和本地缓存。`ARTIFICIAL_ANALYSIS_API_KEY` 只是可选的增强项，用来获取 Artificial Analysis 的最新实时数据。
+- **没有模型列表？** 先把任务顺利完成，再顺口提出帮你记住 App 里实际能选的模型——全程对话式，不用改 JSON。
+- **不想装依赖？** 纯 Python 3.10+ 标准库实现，不需要额外安装任何第三方包。
+- **不是代码项目？** 办公文档、表格、演示文稿、创作素材目录和空白文件夹都能用，`guide` 会根据目录里的东西调整建议。
+- **不说黑话，不做审问。** 用你的语言、最平常的词交流，直接把活干起来。真正关键时才问一道带推荐选项的选择题，总数最多三道；每道都带默认项，不回答也能按安全默认继续。
 
-### 1. 个人模型档案（针对仅 UI 可见模型列表的 Agent）
-
-Antigravity 桌面端 / IDE、Claude Code、Cursor 等 Agent 的模型下拉框不会写入可读本地文件。想让 `guide` 严格从你账号实际可用的模型里挑选，有两种方式：
-
-- **交互建档（最省心）**：首次直接运行 `/guide`，按提示确认一遍即可，它会自动帮你保存到 `~/.agents/guide/models.json`。
-- **手动生成模板**：在 Skill 目录之外生成模板，编辑填入你的可用模型与推理等级，并将 `"is_template"` 改为 `false` 确认生效：
-
-```bash
-python scripts/discover_env.py --init-profile
-```
-
-由于 `~/.agents/guide/models.json` 存放在 Skill 目录之外，后续更新 `guide` 时不会被覆盖。
-
-### 2. Artificial Analysis API Key
-
-在环境变量中配置 `ARTIFICIAL_ANALYSIS_API_KEY` 即可直连 Artificial Analysis API v2 拉取最新数据（免费层 Key 也自动支持）。不配置时，`guide` 会自动通过本地缓存（`~/.agents/guide/leaderboard-cache.json`）与联网回退正常工作。
+## 进阶 CLI 用法
 
 <details>
-<summary><strong>进阶 CLI 用法</strong>（面向进阶用户的脚本直调命令）</summary>
-
-你可以直接运行内置脚本进行本地环境盘点、跨 Agent 技能审计，或按任务域（`coding`、`agentic`、`reasoning`、`frontend`、`research`、`math`、`domain_pro`、`writing`、`quick_edit`、`media`）查询榜单与确定性选型：
+<summary><strong>面向进阶用户的脚本直调命令</strong>（全部可选）</summary>
 
 ```bash
-# 一体化盘点本地技能、模型与工作区上下文（紧凑投影 + 按任务预排）
+# 一体化本地盘点：技能、模型与工作区上下文，按任务预排
 python scripts/discover_env.py --all --context --compact --task "fix OAuth race condition" --json
+
+# 救场/接力/验收用的只读变更摘要（敏感路径自动脱敏）
+python scripts/discover_env.py --diff-summary --json
+
+# 一次性只读环境体检：技能、项目规则、模型与 MCP
+python scripts/discover_env.py --audit --compact --json
+
+# MCP 服务器清单：只输出名称，绝不暴露配置体
+python scripts/discover_env.py --mcp --compact --json
 
 # 跨所有已知 Agent 目录审计全部技能
 python scripts/discover_env.py --agent all --skills --compact --json
 
-# 显式指定任务域拉取榜单
+# 对话式记住你的可用模型，无需手改 JSON
+python scripts/discover_env.py --agent codex --profile-upsert '{"id": "gpt-5.2", "reasoning_levels": ["low", "medium", "high"], "cost_tier": "medium"}' --json
+
+# 查看可选的偏好账本（绝不自动创建文件）
+python scripts/discover_env.py --prefs --json
+
+# 记住默认偏好或一条模型使用经验
+python scripts/discover_env.py --prefs-set '{"default_preference": "quality"}'
+python scripts/discover_env.py --prefs-add-note "优先给出简洁的要点总结" --note-model gpt-5.2 --note-domain coding --note-sentiment positive
+
+# 真正的推荐：把盘点结果里你自己的模型清单当作"已核实候选"传进去。
+# 只有你实际拥有的模型才可能被推荐——绝不会推荐榜单上的名字。
+python scripts/discover_env.py --agent codex --all --context --compact --json |
+  python scripts/fetch_benchmarks.py --candidates-json - --task "fix the auth race" --complexity high --preference balanced --budget low --current-model "gpt-5.2" --session-depth deep --compact --explain --json
+
+# 纯榜单查询（不传候选）：只报排名，不给任何切换建议
+python scripts/fetch_benchmarks.py --task "fix the auth race" --complexity high --preference balanced --budget low --current-model "gpt-5.2" --session-depth deep --compact --explain --json
+
+# 显式指定任务域（coding、writing、office_docs、ideation、decision 等）
 python scripts/fetch_benchmarks.py --task-domain coding --json
 
-# 从任务描述自动推断任务域，并输出选型理由链
-python scripts/fetch_benchmarks.py --task "修复认证刷新流程里的并发竞争问题" --explain
-
-# 只读本地缓存（紧凑投影 + 理由链，不联网）
+# 只读本地缓存，完全离线
 python scripts/fetch_benchmarks.py --cache-only --compact --explain --json
-
-# 针对指定模型执行确定性选型与推理等级推荐
-python scripts/fetch_benchmarks.py --task "fix the auth race" --complexity high --preference balanced --query "Claude Opus 4.6" --compact --json
-
-# 基于本地候选模型 JSON 执行确定性选型
-python scripts/fetch_benchmarks.py --candidates-json models.json --task-domain coding --complexity medium --preference balanced --compact --json
 ```
 
-缓存有效期与请求超时可通过 `--aa-ttl-hours`、`--lmarena-ttl-hours` 和 `--timeout` 调整。
+`--candidates-json` 接受模型数组、`{"models": [...]}` 或单宿主发现输出；直接传原始多宿主 `models.json` 会被拒绝，并提示先对当前宿主执行发现。不传候选时只是榜单查询（`recommendation.candidate_source` 为 `query` 或 `leaderboard`），不会建议切换。
+
+未确认模板自身的条目只供查看，绝不参与个人推荐；但同一宿主的原生目录独立发现的模型仍可推荐，即使与模板条目同 ID，也不会混入模板别名、档位、成本或显示名。没有可信候选时返回显式空结果：`basis: none`、无首选与备选、`switch_decision: null`，绝不回退榜单。显式确认档案后，其条目才恢复推荐资格。
+
+模型可选与推理档有证据是两件事。档位为推测或缺失时，`effort_source: target_unverified` 只表示期望深度，不代表本机一定可选；榜单中某个档位变体也不能证明本机支持它。精简发现会保留别名与档位证据标记，因此通过别名匹配得到的切换建议与完整输出一致。
+
+缓存有效期与请求超时可通过 `--aa-ttl-hours`、`--lmarena-ttl-hours`、`--public-ttl-hours` 和 `--timeout` 调整。使用 `--prefs-file <path>` 指定偏好文件，或使用 `--use-prefs` 读取默认偏好账本。
 
 </details>
 

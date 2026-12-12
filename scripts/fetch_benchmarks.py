@@ -10,6 +10,8 @@ Never attempts to bypass Cloudflare or anti-bot gates.
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import os
 import re
@@ -33,6 +35,17 @@ AA_MODELS_FREE_URL = f"{AA_BASE_URL}/free"
 LMARENA_MIRROR_URL = "https://api.wulong.dev/arena-ai-leaderboards/v1/leaderboard"
 LMARENA_GITHUB_RAW_URL = "https://raw.githubusercontent.com/oolong-tea-2026/arena-ai-leaderboards/main/data/latest.json"
 LMARENA_HF_ROWS_URL = "https://datasets-server.huggingface.co/rows?dataset=lmarena-ai%2Fleaderboard-dataset&split=latest&offset=0&length=100"
+
+# Key-free public coding benchmarks. Tried in order; the first usable source wins.
+# SWE-bench publishes a static leaderboard JSON; LiveBench publishes a static CSV
+# whose date-labelled path changes per release. This is a snapshot URL: when
+# LiveBench rotates releases the fetch returns status="error" and callers fall
+# back to LMArena / none until PUBLIC_LIVEBENCH_TABLE_URLS is updated.
+PUBLIC_SWE_BENCH_URL = "https://raw.githubusercontent.com/SWE-bench/swe-bench.github.io/master/data/leaderboards.json"
+PUBLIC_LIVEBENCH_TABLE_URLS = (
+    "https://livebench.ai/data/20261025/table.csv",
+)
+PUBLIC_CODING_DOMAINS = frozenset({"coding", "agentic", "frontend"})
 
 # Categories published by api.wulong.dev (note "code", not "coding")
 MIRROR_CATEGORIES = frozenset({
@@ -222,6 +235,36 @@ TASK_DOMAIN_PROFILES: dict[str, dict[str, Any]] = {
         "lmarena_categories": ["text-to-image", "image-edit", "text-to-video", "image-to-video", "video-edit", "vision", "text"],
         "lmarena_exact_categories": {"text-to-image", "image-edit", "text-to-video", "image-to-video", "video-edit", "vision"},
     },
+    # Universal non-technical domains: daily work, creativity, and personal decisions.
+    "ideation": {
+        "aa_metrics": ["ifbench", "artificial_analysis_intelligence_index"],
+        "aa_exact_metrics": {"ifbench", "artificial_analysis_intelligence_index"},
+        "aa_generic_metrics": frozenset(),
+        "aa_component_keywords": ("instruct", "creative", "ifbench"),
+        "lmarena_categories": ["text"],
+        "lmarena_exact_categories": {"text"},
+    },
+    "office_docs": {
+        "aa_metrics": ["ifbench", "artificial_analysis_intelligence_index", "long_context"],
+        "aa_exact_metrics": {"ifbench", "artificial_analysis_intelligence_index"},
+        "aa_generic_metrics": frozenset(),
+        "aa_component_keywords": ("instruct", "document", "table", "ifbench", "context"),
+        "lmarena_categories": ["document", "text"],
+        "lmarena_exact_categories": {"document", "text"},
+    },
+    "decision": {
+        "aa_metrics": [
+            "artificial_analysis_intelligence_index",
+            "gpqa",
+            "hle",
+            "artificial_analysis_engineering_index",
+        ],
+        "aa_exact_metrics": {"artificial_analysis_intelligence_index", "gpqa", "hle"},
+        "aa_generic_metrics": frozenset({"artificial_analysis_engineering_index"}),
+        "aa_component_keywords": ("reason", "strategy", "hle", "gpqa", "omniscience"),
+        "lmarena_categories": ["text", "search"],
+        "lmarena_exact_categories": {"text"},
+    },
 }
 
 
@@ -288,7 +331,13 @@ def _normalize_name(name: str) -> str:
     return _parse_model_identity(name)["canon"]
 
 
-def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 15) -> Any:
+def _http_get_json(
+    url: str,
+    headers: dict[str, str] | None = None,
+    timeout: int = 15,
+    *,
+    allow_text: bool = False,
+) -> Any:
     req_headers = {"User-Agent": "guide/1.0", "Accept": "application/json"}
     if headers:
         req_headers.update(headers)
@@ -296,7 +345,13 @@ def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         charset = resp.headers.get_content_charset() or "utf-8"
         raw = resp.read().decode(charset, errors="replace")
-        return json.loads(raw)
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            # Public CSV leaderboards are not JSON; opt-in callers get the raw body.
+            if allow_text:
+                return {"_raw_text": raw, "_content_type": resp.headers.get_content_type()}
+            raise
 
 
 def _aa_model_record(row: dict[str, Any]) -> dict[str, Any]:
@@ -342,6 +397,38 @@ def _fetch_aa_endpoint(url: str, key: str, max_pages: int, timeout: float) -> tu
     return models, meta
 
 
+def _safe_error_summary(exc: BaseException) -> str:
+    """Describe a fetch failure without echoing anything the caller sent.
+
+    An exception raised while a request carries ``x-api-key`` can embed the key,
+    a request header, a query parameter, or a third-party response body in its
+    message. Only a fixed error class, a legitimate numeric HTTP status, and the
+    exception's own ``reason`` *class* are safe to disclose.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, "code", None)
+        if isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599:
+            return f"http error {code}"
+        return "http error"
+    if isinstance(exc, urllib.error.URLError):
+        return f"url error ({type(getattr(exc, 'reason', None)).__name__})"
+    if isinstance(exc, json.JSONDecodeError):
+        line = getattr(exc, "lineno", None)
+        column = getattr(exc, "colno", None)
+        if isinstance(line, int) and isinstance(column, int):
+            return f"invalid json response (line {line}, column {column})"
+        return "invalid json response"
+    if isinstance(exc, OSError):
+        errno = getattr(exc, "errno", None)
+        if isinstance(errno, int) and not isinstance(errno, bool):
+            return f"network error (errno {errno})"
+        return "network error"
+    if isinstance(exc, ValueError):
+        # e.g. an invalid request header; never echo the offending value.
+        return "invalid request"
+    return f"{type(exc).__name__}"
+
+
 def fetch_artificial_analysis(
     api_key: str | None = None,
     max_pages: int = 5,
@@ -372,6 +459,8 @@ def fetch_artificial_analysis(
 
     attempts: list[dict[str, Any]] = []
     for url in chain:
+        # `url` is always one of this module's own constants, never a caller
+        # value, so it is safe to disclose as the endpoint identifier.
         try:
             models, meta = _fetch_aa_endpoint(url, key, max_pages, timeout)
             if not models:
@@ -388,12 +477,17 @@ def fetch_artificial_analysis(
                 "error": None,
             }
         except urllib.error.HTTPError as exc:
-            attempts.append({"endpoint": url, "http_status": exc.code, "error": str(exc)})
+            code = getattr(exc, "code", None)
+            attempts.append({
+                "endpoint": url,
+                "http_status": code if isinstance(code, int) and not isinstance(code, bool) else None,
+                "error": _safe_error_summary(exc),
+            })
             # Only an auth/tier rejection means "try the next endpoint".
-            if exc.code not in (401, 403):
+            if code not in (401, 403):
                 break
-        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
-            attempts.append({"endpoint": url, "error": str(exc)})
+        except Exception as exc:  # noqa: BLE001 - every failure must be reported safely
+            attempts.append({"endpoint": url, "error": _safe_error_summary(exc)})
             break
 
     return {
@@ -461,10 +555,10 @@ def fetch_lmarena(categories: list[str] | None = None, timeout: float = 8.0) -> 
             ] if isinstance(models, list) else []
             return cat, rows, None if rows else "no mirror rows returned"
         except (urllib.error.HTTPError, json.JSONDecodeError) as exc:
-            return cat, None, str(exc)
+            return cat, None, _safe_error_summary(exc)
         except OSError as exc:
             breaker.trip()
-            return cat, None, str(exc)
+            return cat, None, _safe_error_summary(exc)
 
     eligible = [cat for cat in cats if cat in MIRROR_CATEGORIES]
     if eligible:
@@ -489,14 +583,14 @@ def fetch_lmarena(categories: list[str] | None = None, timeout: float = 8.0) -> 
             if not leaderboards:
                 errors["github_fallback"] = "no requested rows returned"
         except (OSError, json.JSONDecodeError) as exc:
-            errors["github_fallback"] = str(exc)
+            errors["github_fallback"] = _safe_error_summary(exc)
 
     def hf(cat):
         try:
             rows = _fetch_hf_category(cat, timeout)
             return cat, rows, None if rows else "no HF rows returned"
         except (OSError, json.JSONDecodeError) as exc:
-            return cat, None, str(exc)
+            return cat, None, _safe_error_summary(exc)
 
     missing = [cat for cat in cats if cat not in leaderboards]
     if missing:
@@ -512,6 +606,186 @@ def fetch_lmarena(categories: list[str] | None = None, timeout: float = 8.0) -> 
     return {
         "status": ("partial" if errors else "ok") if leaderboards else "error",
         "leaderboards": leaderboards, "errors": errors, "circuit_open": breaker.tripped(),
+    }
+
+
+def _public_score(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return round(float(value), 4)
+    except (TypeError, ValueError):
+        return None
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return round((ordered[middle - 1] + ordered[middle]) / 2.0, 4)
+
+
+def _normalize_public_coding_rows(rows: list[dict[str, Any]], suite_hint: str) -> list[dict[str, Any]]:
+    """Normalize public-leaderboard rows to `{model, score, rank, suite}`.
+
+    SWE-bench Verified scores a model *with an agent scaffold*, so one model can
+    appear multiple times. Per-model scores are aggregated with the median of all
+    published entries (per suite) instead of taking the best scaffold result.
+    """
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        model = str(
+            row.get("model") or row.get("model_name") or row.get("model_display") or row.get("name") or ""
+        ).strip()
+        if not model or model.lower() in ("multiple", "unknown", "n/a", "none"):
+            continue
+        score = _public_score(
+            row.get("score") if row.get("score") is not None else row.get("resolved")
+        )
+        if score is None:
+            continue
+        suite = str(row.get("suite") or suite_hint).strip() or suite_hint
+        canon = _parse_model_identity(model)["canon"] or model.lower()
+        entry = groups.setdefault(canon + "\x00" + suite, {"model": model, "suite": suite, "scores": []})
+        entry["scores"].append(score)
+    normalized = [
+        {"model": entry["model"], "score": _median(entry["scores"]), "rank": None, "suite": entry["suite"]}
+        for entry in groups.values()
+    ]
+    ordered = sorted(normalized, key=lambda item: (-item["score"], item["model"].lower()))
+    for index, item in enumerate(ordered, start=1):
+        item["rank"] = index
+    return ordered
+
+
+def _parse_swe_bench_payload(payload: Any) -> list[dict[str, Any]]:
+    """Extract the SWE-bench Verified board from the public leaderboards JSON."""
+    if not isinstance(payload, dict):
+        return []
+    boards = payload.get("leaderboards")
+    if not isinstance(boards, list):
+        return []
+    target = next(
+        (
+            board for board in boards
+            if isinstance(board, dict) and "verified" in str(board.get("name") or "").lower()
+        ),
+        None,
+    )
+    if target is None:
+        return []
+    rows: list[dict[str, Any]] = []
+    for item in target.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        display = str(item.get("model_display") or "").strip()
+        if not display or display.lower() == "multiple":
+            display = str(item.get("name") or "").strip()
+        rows.append({
+            "model": display,
+            "resolved": item.get("resolved"),
+            "suite": "swe_bench_verified",
+        })
+    return _normalize_public_coding_rows(rows, "swe_bench_verified")
+
+
+def _parse_livebench_payload(payload: Any) -> list[dict[str, Any]]:
+    """Parse LiveBench CSV/JSON into coding scores.
+
+    The current LiveBench table is a wide CSV (one column per suite); older or
+    mirrored payloads may instead be `{model, score, suite}` lists.
+    """
+    if isinstance(payload, dict) and isinstance(payload.get("_raw_text"), str):
+        text = payload["_raw_text"].lstrip("\ufeff")
+        reader = csv.DictReader(io.StringIO(text))
+        fieldnames = [str(name or "").strip() for name in (reader.fieldnames or [])]
+        lowered = {name.lower(): name for name in fieldnames}
+        model_key = next((lowered[k] for k in ("model", "model_name", "name") if k in lowered), None)
+        if model_key is None:
+            return []
+        score_key = next(
+            (lowered[k] for k in ("coding", "overall", "average", "score") if k in lowered),
+            None,
+        )
+        if score_key is None:
+            return []
+        suite = "livebench_coding" if score_key.lower() == "coding" else "livebench"
+        rows = [
+            {"model": row.get(model_key), "score": row.get(score_key), "suite": suite}
+            for row in reader
+        ]
+        return _normalize_public_coding_rows(rows, suite)
+
+    if isinstance(payload, list):
+        return _normalize_public_coding_rows(payload, "livebench")
+    if isinstance(payload, dict):
+        if isinstance(payload.get("rows"), list):
+            hf_rows = [
+                item.get("row") for item in payload["rows"]
+                if isinstance(item, dict) and isinstance(item.get("row"), dict)
+            ]
+            rows = _normalize_public_coding_rows(hf_rows, "livebench")
+            if rows:
+                return rows
+        items = payload.get("models")
+        if isinstance(items, list):
+            return _normalize_public_coding_rows(items, "livebench")
+        grouped: list[dict[str, Any]] = []
+        for suite, value in payload.items():
+            if isinstance(value, list):
+                grouped.extend(
+                    {**row, "suite": row.get("suite") or suite}
+                    for row in value if isinstance(row, dict)
+                )
+        return _normalize_public_coding_rows(grouped, "livebench")
+    return []
+
+
+def _public_http_payload(url: str, timeout: float) -> Any:
+    """Fetch either JSON or raw text without breaking older `_http_get_json` doubles."""
+    try:
+        return _http_get_json(url, timeout=timeout, allow_text=True)
+    except TypeError:
+        # Test doubles and third-party monkeypatches may not accept `allow_text`.
+        return _http_get_json(url, timeout=timeout)
+
+
+def fetch_public_coding_benchmarks(timeout: float = 8.0) -> dict[str, Any]:
+    """Fetch a key-free public coding/agent benchmark, trying sources in order.
+
+    Never raises: every source failure is collected and returned as
+    `status: "error"`, so a missing key or blocked network degrades gracefully.
+    """
+    errors: list[str] = []
+    sources: list[tuple[str, str, Any]] = [("swe_bench_verified", PUBLIC_SWE_BENCH_URL, _parse_swe_bench_payload)]
+    sources.extend(("livebench_coding", url, _parse_livebench_payload) for url in PUBLIC_LIVEBENCH_TABLE_URLS)
+
+    for suite_hint, url, parser in sources:
+        try:
+            payload = _public_http_payload(url, timeout)
+            models = parser(payload)
+            if not models:
+                errors.append(f"{url}: no usable rows")
+                continue
+            return {
+                "status": "ok",
+                "source_url": url,
+                "suite": models[0].get("suite") or suite_hint,
+                "models": models,
+                "error": None,
+            }
+        except Exception as exc:  # noqa: BLE001 - public layer must never raise
+            errors.append(f"{url}: {_safe_error_summary(exc)}")
+
+    return {
+        "status": "error",
+        "source_url": None,
+        "suite": None,
+        "models": [],
+        "error": "; ".join(errors) or "public coding fetch failed",
     }
 
 
@@ -993,7 +1267,26 @@ DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
     "media": (
         "image generation", "video generation", "text-to-image", "text-to-video",
-        "image edit", "video edit", "picture", "插画", "生图", "图片生成", "视频生成", "剪辑",
+        "image edit", "video edit", "video", "image", "picture",
+        "插画", "生图", "图片生成", "视频生成", "剪辑", "短片", "宣传片",
+    ),
+    "ideation": (
+        "brainstorm", "ideation", "idea", "ideas", "inspiration", "creative concept",
+        "pitch angle", "content topic", "no idea", "blank page", "campaign concept",
+        "头脑风暴", "没头绪", "没思路", "找灵感", "灵感", "创意", "选题", "出主意",
+        "打开思路", "点子", "策划案", "不知道从哪开始", "没想法",
+    ),
+    "office_docs": (
+        "excel", "spreadsheet", "xlsx", "csv", "pptx", "powerpoint", "word doc", "docx",
+        "pdf", "invoice", "report deck", "quarterly review", "meeting notes", "resume", "data table",
+        "表格", "报表", "发票", "汇报", "年终总结", "周报", "月报", "简历", "会议纪要",
+        "整理数据", "合并表格", "做个ppt", "做ppt", "写ppt", "文档整理", "合同模板",
+    ),
+    "decision": (
+        "decision", "pros and cons", "which option", "career choice", "business plan",
+        "roadmap", "prioritize", "learning path", "study plan", "offer comparison", "go-to-market",
+        "做决定", "怎么选", "优缺点", "选哪个", "职业规划", "学习路线", "学习计划",
+        "商业计划", "优先级", "取舍", "值不值得", "拿不定主意",
     ),
 }
 
@@ -1007,10 +1300,39 @@ DOMAIN_KEYWORD_WEIGHTS: dict[str, int] = {
     "race condition": 3, "形式逻辑": 3, "数理逻辑": 3, "数学逻辑": 3,
     "readme": 2, "documentation": 2, "文档": 2,
     "compare sources": 3, "summarize docs": 3, "press release": 3, "bump version": 3,
+    # ideation: multi-word phrases are more specific than their component words.
+    "creative concept": 3, "pitch angle": 3, "content topic": 3, "campaign concept": 3,
+    "blank page": 2, "头脑风暴": 3, "不知道从哪开始": 3, "打开思路": 3,
+    # office_docs: beat shorter overlaps like "文档" (writing) and "合同" (domain_pro).
+    "word doc": 3, "report deck": 3, "quarterly review": 3, "meeting notes": 3, "data table": 3,
+    "文档整理": 3, "合并表格": 3, "合同模板": 3, "年终总结": 2, "会议纪要": 2, "整理数据": 2,
+    # decision: distinguish real decision tasks from generic "plan"/"规划".
+    "pros and cons": 3, "which option": 3, "career choice": 3, "business plan": 3,
+    "learning path": 3, "study plan": 3, "offer comparison": 3, "go-to-market": 3,
+    "职业规划": 3, "拿不定主意": 3, "学习路线": 2, "学习计划": 2, "商业计划": 2,
+    "做决定": 2, "怎么选": 2, "优缺点": 2, "选哪个": 2, "优先级": 2, "取舍": 2, "值不值得": 2,
 }
 
 
 _DOMAIN_STEMS = {"autonom", "orchestrat", "architect", "implement", "refactor", "debug", "test"}
+
+# Audience hints let the guide layer switch between plain daily language and
+# engineering wording without asking the user to declare an identity.
+TECHNICAL_DOMAINS = frozenset({"coding", "agentic", "frontend", "math"})
+GENERAL_DOMAINS = frozenset({"ideation", "office_docs", "decision", "writing", "media"})
+
+
+def _audience_hint(best_domain: str, scores: dict[str, int]) -> str:
+    """Return technical / general / hybrid for the inferred task."""
+    matched = {domain for domain, score in scores.items() if score > 0}
+    if (matched & TECHNICAL_DOMAINS) and (matched & GENERAL_DOMAINS):
+        return "hybrid"
+    if best_domain in TECHNICAL_DOMAINS:
+        return "technical"
+    if best_domain in GENERAL_DOMAINS:
+        return "general"
+    # reasoning / research / domain_pro / quick_edit are inherently hybrid.
+    return "hybrid"
 
 
 def _domain_pattern(keyword: str) -> re.Pattern | None:
@@ -1033,9 +1355,10 @@ _DOMAIN_MATCHERS = {
 def infer_task_domain(description: str) -> dict[str, Any]:
     """Infer a task domain from a free-form task description.
 
-    Returns the winning domain plus the evidence, so the agent can show (or
-    override) the inference instead of trusting a black box. Never fabricates a
-    domain: an unmatched description falls back to `reasoning` with low confidence.
+    Returns the winning domain plus an `audience_hint` (technical / general /
+    hybrid) and the evidence, so the agent can show (or override) the inference
+    instead of trusting a black box. Never fabricates a domain: an unmatched
+    description falls back to `reasoning` with low confidence.
     """
     text = (description or "").lower()
     scores: dict[str, int] = {}
@@ -1066,6 +1389,7 @@ def infer_task_domain(description: str) -> dict[str, Any]:
             "scores": {},
             "matched_keywords": {},
             "is_composite": False,
+            "audience_hint": "hybrid",
         }
 
     order = list(DOMAIN_KEYWORDS)
@@ -1090,6 +1414,7 @@ def infer_task_domain(description: str) -> dict[str, Any]:
         "scores": scores,
         "matched_keywords": hits,
         "is_composite": is_composite,
+        "audience_hint": _audience_hint(best, scores),
         **({"secondary_domain": others[0]} if is_composite else {}),
     }
 
@@ -1147,11 +1472,16 @@ def build_explanation(result: dict[str, Any], inference: dict[str, Any] | None =
     )
 
     freshness_parts: list[str] = []
-    for src in ("artificial_analysis", "lmarena"):
+    freshness_sources = ["artificial_analysis", "lmarena"]
+    public_source_status = (sources.get("public_coding") or {}).get("status")
+    public_model_count = (sources.get("public_coding") or {}).get("models") or 0
+    if public_source_status in ("ok", "partial", "cache_hit", "error") or public_model_count:
+        freshness_sources.append("public_coding")
+    for src in freshness_sources:
         info = freshness.get(src) or {}
         age = info.get("age_hours")
         ttl = info.get("ttl_hours")
-        status = (sources.get(src) or {}).get("status")
+        status = (sources.get(src) or {}).get("status") or info.get("status")
         age_txt = f"age={age}h" if age is not None else "age=unknown"
         ttl_txt = f"ttl={ttl}h" if ttl is not None else "ttl=unknown"
         freshness_parts.append(f"{src}: {age_txt}, {ttl_txt}, status={status}")
@@ -1177,6 +1507,93 @@ def build_explanation(result: dict[str, Any], inference: dict[str, Any] | None =
     if not (res.get("aa_available_evaluation_keys") or []):
         lines.append("   Warning: no Artificial Analysis evaluation keys in cache; AA ranking is unavailable.")
 
+    rec = result.get("recommendation") or {}
+    public_source = sources.get("public_coding") or {}
+    public_info = freshness.get("public_coding") or {}
+    public_status = public_source.get("status")
+    next_step = 5
+    if (
+        public_status in ("ok", "partial", "cache_hit", "error")
+        or public_source.get("models")
+        or public_info.get("fetched_at")
+    ):
+        public_models = public_source.get("models")
+        age_value = public_info.get("age_hours")
+        lines.append(
+            f"{next_step}. Public coding (key-free) — "
+            f"status={public_status or 'unknown'}; "
+            f"suite={public_source.get('suite') or 'unknown'}; "
+            f"models={public_models if isinstance(public_models, int) else 'unknown'}; "
+            f"source={public_source.get('source_url') or 'none'}; "
+            f"age={age_value if age_value is not None else 'unknown'}h."
+        )
+        next_step += 1
+        if public_source.get("suite") == "swe_bench_verified":
+            lines.append(
+                "   Note: SWE-bench Verified rows combine a model with an agent scaffold; "
+                "per-model scores shown here are medians across all published entries."
+            )
+        if rec.get("basis") == "public_coding_fallback":
+            primary = rec.get("primary") or {}
+            evidence = primary.get("public_coding") or {}
+            lines.append(
+                "   Artificial Analysis is unavailable, so the ranking basis is public_coding_fallback: "
+                f"{primary.get('display_name')} leads on {evidence.get('suite')} "
+                f"(score={evidence.get('score')}, rank=#{evidence.get('rank')}); "
+                "LMArena is used only to cross-check near-ties."
+            )
+        elif isinstance((rec.get("primary") or {}).get("public_coding"), dict):
+            evidence = rec["primary"]["public_coding"]
+            lines.append(
+                f"   AA remains primary; public coding corroborates {rec['primary'].get('display_name')} "
+                f"on {evidence.get('suite')} (score={evidence.get('score')}, rank=#{evidence.get('rank')})."
+            )
+        elif public_source.get("status") == "error":
+            lines.append(f"   Public coding fetch failed gracefully: {public_source.get('error')}")
+
+    if rec.get("budget"):
+        exact_mode = f"budget={rec.get('budget')}"
+        budget_lines = [
+            line for line in (rec.get("audit_trail") or [])
+            if str(line).startswith("budget=") and str(line) != exact_mode
+        ]
+        lines.append(
+            f"{next_step}. Budget — mode={rec.get('budget')}; "
+            + ("; ".join(budget_lines) if budget_lines else "no cost signal applied")
+        )
+        next_step += 1
+
+    if isinstance(rec.get("switch_decision"), dict):
+        decision = rec["switch_decision"]
+        gain = decision.get("gain_pct")
+        gain_txt = f"{gain:.2f}%" if isinstance(gain, (int, float)) else "unranked"
+        lines.append(
+            f"{next_step}. Stay vs. Switch — action={decision.get('action')}; gain={gain_txt}; "
+            f"reason={decision.get('reason')}"
+        )
+        next_step += 1
+
+    source = rec.get("candidate_source")
+    if source in ("query", "leaderboard"):
+        lines.append(
+            f"{next_step}. Candidate source = '{source}': this is a leaderboard lookup, not a "
+            "statement about which models you can call. No model is recommended for switching; "
+            "pass a verified catalogue with --candidates-json to get a real recommendation."
+        )
+        next_step += 1
+
+    if source == "candidates":
+        for item in (rec.get("primary"), rec.get("runner_up")):
+            if item and item.get("effort_source") == "target_unverified":
+                lines.append(
+                    f"{next_step}. Reasoning depth for {item['id']} is not verified locally. "
+                    "Any displayed target is a preference, not a selectable setting; "
+                    "benchmark variants do not establish local availability."
+                )
+                next_step += 1
+    if rec.get("candidate_note"):
+        lines.append(f"{next_step}. Candidate catalogue note: {rec['candidate_note']}")
+
     return lines
 
 EFFORT_LADDER = ("low", "medium", "high", "xhigh", "max")
@@ -1189,31 +1606,155 @@ EFFORT_TARGETS: dict[tuple[str, str], str] = {
 QUALITY_BANDS: dict[str, float] = {"fast": 0.80, "balanced": 0.88, "quality": 0.95}
 
 
-def _parse_candidates_json(raw: str) -> list[dict[str, Any]]:
+def _parse_candidates_payload(raw: str) -> dict[str, Any]:
+    """Parse a candidate catalogue together with its trust metadata.
+
+    Returns ``{"candidates": [...], "profile_is_template": bool,
+    "candidate_note": str | None}``.  A discovery payload that is still an
+    unconfirmed starter template cannot become a personal recommendation:
+    entries that are not provably from an independent native directory are
+    isolated.  When nothing can be proven, the whole batch becomes an explicit
+    empty catalogue — never ``None`` and never a leaderboard fallback.
+    """
     data = json.loads(raw)
     items: Any = None
+    models_meta: dict[str, Any] = {}
     if isinstance(data, list):
         items = data
     elif isinstance(data, dict):
+        if isinstance(data.get("agents"), dict):
+            raise ValueError(
+                "this is a raw multi-host models.json profile (agents.<host>); it is not a "
+                "candidate list. Run discovery for the host you are on and pass that "
+                "payload instead, e.g. "
+                "`discover_env.py --agent <host> --models --json | fetch_benchmarks.py "
+                "--candidates-json -`. Hosts are never merged automatically."
+            )
         models_val = data.get("models")
+        # Trust metadata may sit in the direct payload block and/or inside a
+        # nested `models` object. Read both before expanding the array.
+        outer_agent = data.get("agent") if isinstance(data.get("agent"), str) else None
+        inner_agent: str | None = None
         if isinstance(models_val, list):
             items = models_val
         elif isinstance(models_val, dict) and isinstance(models_val.get("models"), list):
             items = models_val["models"]
+            if isinstance(models_val.get("agent"), str):
+                inner_agent = models_val["agent"]
+            if "coverage" in models_val:
+                models_meta["coverage"] = models_val["coverage"]
+            for provenance_key in ("profile_exists", "profile_path"):
+                if provenance_key in models_val:
+                    models_meta[provenance_key] = models_val[provenance_key]
+        if isinstance(data.get("profile_is_template"), bool) or (
+            isinstance(models_val, dict) and isinstance(models_val.get("profile_is_template"), bool)
+        ):
+            # A template flag anywhere in the payload must gate the whole batch.
+            models_meta["profile_is_template"] = (
+                data.get("profile_is_template") is True
+                or (isinstance(models_val, dict) and models_val.get("profile_is_template") is True)
+            )
+        agents = [value for value in (outer_agent, inner_agent) if value]
+        if agents:
+            models_meta["agent"] = "unknown" if any(value == "unknown" for value in agents) else agents[-1]
+        if "coverage" in data:
+            models_meta["coverage"] = data["coverage"]
+        for provenance_key in ("profile_exists", "profile_path"):
+            if provenance_key in data:
+                models_meta[provenance_key] = data[provenance_key]
     if not isinstance(items, list):
         raise ValueError("expected a JSON list, {'models': [...]}, or discover_env --models --json payload")
+
     parsed: list[dict[str, Any]] = []
+    native_flags: list[bool] = []
     for entry in items:
-        if not isinstance(entry, dict) or not str(entry.get("id") or "").strip():
+        if not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip():
             raise ValueError("each candidate must be an object with a non-empty 'id'")
         parsed.append({
-            "id": str(entry["id"]).strip(),
+            "id": entry["id"].strip(),
             "display_name": str(entry.get("display_name") or entry["id"]).strip(),
             "aliases": [str(a).strip() for a in (entry.get("aliases") or []) if str(a).strip()],
             "reasoning_levels": list(entry["reasoning_levels"]) if isinstance(entry.get("reasoning_levels"), list) else None,
             "default_reasoning_level": entry.get("default_reasoning_level"),
+            "reasoning_levels_inferred": entry.get("reasoning_levels_inferred") is True,
+            # Additive cost signals supplied by discover_env --models / user profiles.
+            "cost_tier": str(entry.get("cost_tier")).strip().lower()
+            if str(entry.get("cost_tier") or "").strip().lower() in ("free", "low", "medium", "high")
+            else None,
+            "quota_tight": entry.get("quota_tight") if isinstance(entry.get("quota_tight"), bool) else None,
         })
-    return parsed
+        source = str(entry.get("source") or "").strip()
+        # A source basename is meaningful only for the host that actually emits
+        # that native catalogue; arbitrary strings and cross-host claims are not
+        # evidence. Codex can name a second native catalogue in its config.
+        native_sources = {
+            "codex": ("models_cache.json", "codex/models_cache.json", "codex/model_catalog_json"),
+            "antigravity-cli": ("antigravity-cli/settings.json",),
+        }
+        native_flags.append(
+            models_meta.get("agent") in native_sources
+            and source in native_sources.get(models_meta["agent"], ())
+        )
+
+    profile_is_template = models_meta.get("profile_is_template") is True
+    # Native entries can only be trusted when the payload is actually a
+    # discovery result (it carries discovery provenance), not a bare catalogue
+    # that merely claims a native-looking `source` string.
+    payload_is_discovery = (
+        isinstance(data, dict)
+        and (
+            isinstance(data.get("agent_detection"), dict)
+            or "profile_exists" in models_meta
+            or "profile_path" in models_meta
+        )
+    )
+    candidate_note: str | None = None
+    candidates = parsed
+    if profile_is_template:
+        if payload_is_discovery and parsed and all(native_flags):
+            candidates = parsed
+        elif payload_is_discovery:
+            candidates = [entry for entry, native in zip(parsed, native_flags) if native]
+            candidate_note = (
+                "The model profile is still an unconfirmed starter template; template entries "
+                "are not treated as models you can actually pick. Review the whole profile and "
+                "run --profile-confirm, or add the models you see in your app, before relying "
+                "on a recommendation."
+            )
+        else:
+            candidates = []
+            candidate_note = (
+                "The payload says the model profile is an unconfirmed starter template but "
+                "does not prove a native discovery origin; no candidate is trusted until the "
+                "profile is reviewed and confirmed."
+            )
+    if str(models_meta.get("agent") or "").strip() == "unknown":
+        # `--agent all` is a cross-host audit, not a personal model catalogue.
+        candidates = []
+        candidate_note = (
+            "This payload is a cross-host audit (`--agent all`), not a personal model "
+            "catalogue; no recommendation is made. Run discovery for your actual host."
+        )
+    return {
+        "candidates": candidates,
+        "profile_is_template": profile_is_template,
+        "candidate_note": candidate_note,
+    }
+
+
+def _parse_candidates_json(raw: str) -> list[dict[str, Any]]:
+    """Parse a candidate catalogue (legacy list-only shape).
+
+    Accepted shapes:
+      * a JSON array of model objects
+      * ``{"models": [...]}``
+      * a discovery payload, ``{"models": {"models": [...]}}``
+
+    An explicitly empty list stays empty: it means "no verified candidates", and
+    must never fall back to the whole leaderboard.  The richer trust-aware parse
+    lives in :func:`_parse_candidates_payload`.
+    """
+    return _parse_candidates_payload(raw)["candidates"]
 
 
 def _clamp_effort(target: str, reasoning_levels: list[str] | None, has_metadata: bool) -> tuple[str | None, str]:
@@ -1280,6 +1821,285 @@ def _best_lm_hit_for_queries(
     return None
 
 
+def _best_public_hit_for_queries(
+    query_strings: list[str],
+    public_models: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the best key-free public coding hit for one candidate."""
+    best: tuple[int, int, dict[str, Any]] | None = None
+    for row in public_models:
+        name = str(row.get("model") or "")
+        for q in query_strings:
+            kind = _match_model_record(q, name)
+            if not kind:
+                continue
+            if kind == "family_hint":
+                qv = _parse_model_identity(q)["version"]
+                rv = _parse_model_identity(name)["version"]
+                if qv and rv and qv != rv:
+                    continue
+            rank = row.get("rank")
+            score_tuple = (MATCH_PRIORITY[kind], -(rank if isinstance(rank, (int, float)) else 999999))
+            if best is None or score_tuple > (best[0], best[1]):
+                best = (score_tuple[0], score_tuple[1], row)
+            break
+    if best is None:
+        return None
+    row = best[2]
+    return {
+        "suite": row.get("suite"),
+        "score": row.get("score"),
+        "rank": row.get("rank"),
+    }
+
+
+def _candidate_cost_signal(
+    candidate: dict[str, Any],
+    aa_model: dict[str, Any] | None = None,
+) -> tuple[str | None, bool]:
+    """Resolve `(cost_tier, quota_tight)` from candidate metadata or AA pricing."""
+    tier = str(candidate.get("cost_tier") or "").strip().lower()
+    if tier not in ("free", "low", "medium", "high"):
+        tier = None
+        pricing = (aa_model or {}).get("pricing")
+        price = pricing.get("price_1m_blended_3_to_1") if isinstance(pricing, dict) else None
+        if isinstance(price, (int, float)) and not isinstance(price, bool):
+            if price < 1.0:
+                tier = "low"
+            elif price <= 8.0:
+                tier = "medium"
+            else:
+                tier = "high"
+    return tier, candidate.get("quota_tight") is True
+
+
+def load_preferences_file(path: Path | str | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Read an explicit preferences JSON file; never creates or mutates it."""
+    if path is None:
+        return None, None
+    p = Path(path).expanduser()
+    if not p.is_file():
+        return None, f"Preferences file not found: {p}"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"Cannot read preferences file {p}: {exc}"
+    if not isinstance(data, dict):
+        return None, f"Preferences file is not a JSON object: {p}"
+    return data, None
+
+
+def _matching_user_experience_notes(
+    preferences: dict[str, Any] | None,
+    candidate_names: dict[str, list[str]],
+) -> list[dict[str, Any]]:
+    """Match `model_notes` to candidate models; disclosure only, never scoring."""
+    if not isinstance(preferences, dict):
+        return []
+    notes = preferences.get("model_notes")
+    if not isinstance(notes, list):
+        return []
+    matched: list[dict[str, Any]] = []
+    for item in notes:
+        if not isinstance(item, dict):
+            continue
+        model = str(item.get("model") or "").strip()
+        if not model:
+            continue
+        matched_id = None
+        for cid, names in candidate_names.items():
+            if any(_match_model_record(model, name) in ("exact", "normalized") for name in names if name):
+                matched_id = cid
+                break
+        if matched_id is None:
+            continue
+        matched.append({
+            "model": model,
+            "matched_candidate": matched_id,
+            "domain": item.get("domain") or "general",
+            "sentiment": item.get("sentiment") or "neutral",
+            "note": str(item.get("note") or ""),
+        })
+    return matched
+
+
+def _switch_decision(
+    current_model: str | None,
+    primary: dict[str, Any] | None,
+    ranked_entries: list[dict[str, Any]],
+    floor: float | None,
+    preference: str,
+    complexity: str,
+    session_depth: str,
+) -> dict[str, Any] | None:
+    """Compare the current model against the top pick, weighted by context cost."""
+    if not current_model or primary is None:
+        return None
+    display = str(primary.get("display_name") or primary.get("id") or "")
+    primary_names = [
+        name for name in (primary.get("matched_aa_name"), display, primary.get("id"))
+        if isinstance(name, str) and name
+    ]
+    if any(_match_model_record(current_model, name) in ("exact", "normalized") for name in primary_names):
+        return {
+            "action": "stay",
+            "reason": "Current model already matches the top recommendation.",
+            "gain_pct": 0.0,
+            "current_model": current_model,
+        }
+
+    current_cap: float | None = None
+    for entry in ranked_entries:
+        names = [
+            name for name in (entry.get("matched_aa_name"), entry.get("display_name"), entry.get("id"))
+            if isinstance(name, str) and name
+        ]
+        if any(_match_model_record(current_model, name) in ("exact", "normalized") for name in names):
+            cap = entry.get("capability_score")
+            if isinstance(cap, (int, float)) and not isinstance(cap, bool):
+                current_cap = float(cap)
+                break
+    if current_cap is None:
+        return {
+            "action": "confirm",
+            "reason": "Current model is unranked; switch if you hit quality limits.",
+            "gain_pct": None,
+            "current_model": current_model,
+        }
+
+    primary_cap = primary.get("capability_score")
+    if not isinstance(primary_cap, (int, float)) or isinstance(primary_cap, bool):
+        return {
+            "action": "confirm",
+            "reason": "Current model is unranked; switch if you hit quality limits.",
+            "gain_pct": None,
+            "current_model": current_model,
+        }
+    gain_pct = round((float(primary_cap) - current_cap) / max(current_cap, 1e-6) * 100.0, 2)
+    threshold = {"fresh": 3.0, "moderate": 8.0, "deep": 15.0}.get(session_depth, 3.0)
+    quality_boost = preference == "quality" and complexity in ("high", "frontier")
+    if quality_boost:
+        threshold /= 2.0
+
+    below_floor = floor is not None and current_cap < floor
+    switch = gain_pct >= threshold or (session_depth == "deep" and below_floor)
+    if quality_boost and session_depth == "deep" and gain_pct <= 2.0:
+        switch = False
+
+    if switch:
+        meets_threshold = gain_pct >= threshold
+        if meets_threshold:
+            reason = (
+                f"Switching gains {gain_pct:.2f}% capability, meeting the "
+                f"{threshold:.1f}% threshold for a {session_depth} session."
+            )
+            if below_floor:
+                reason += " The current model is also below the quality floor."
+        else:
+            reason = (
+                f"Switching gains {gain_pct:.2f}% capability, but the current model "
+                f"is below the quality floor for a {session_depth} session."
+            )
+    else:
+        reason = (
+            f"Switch gain {gain_pct:.2f}% is below the {threshold:.1f}% threshold for a "
+            f"{session_depth} session; staying preserves conversation context."
+        )
+    return {
+        "action": "switch" if switch else "stay",
+        "reason": reason,
+        "gain_pct": gain_pct,
+        "current_model": current_model,
+    }
+
+
+def _recommendation_switch_decision(
+    candidate_source: str,
+    current_model: str | None,
+    primary: dict[str, Any] | None,
+    ranked_entries: list[dict[str, Any]],
+    floor: float | None,
+    preference: str,
+    complexity: str,
+    session_depth: str,
+) -> dict[str, Any] | None:
+    """Only a verified, non-empty candidate catalogue may produce a personal action.
+
+    Leaderboard and `--query` runs may still display historical ranks and a
+    primary/runner-up for context, but their `switch_decision` must stay JSON
+    ``null``: a model that only exists in benchmark data is not one the user can
+    switch to.
+    """
+    if candidate_source != "candidates" or primary is None:
+        return None
+    return _switch_decision(
+        current_model, primary, ranked_entries, floor, preference, complexity, session_depth
+    )
+
+
+def _apply_budget_ordering(
+    entries: list[dict[str, Any]],
+    budget: str,
+    complexity: str,
+    floor: float | None,
+    audit: list[str],
+) -> list[dict[str, Any]]:
+    """Reorder already capability/speed-sorted entries for cost and quota constraints.
+
+    Only qualified entries are reshuffled; anything below the quality floor keeps
+    its position at the tail of the ranking.
+    """
+    if budget == "unlimited":
+        audit.append("budget=unlimited: no cost or quota penalty applied")
+        return entries
+
+    qualified = [
+        entry for entry in entries
+        if floor is None or (entry.get("capability_score") or 0.0) >= floor
+    ]
+    below_floor = [entry for entry in entries if entry not in qualified]
+
+    if budget == "low":
+        cheap = [
+            entry for entry in qualified
+            if entry.get("cost_tier") in ("free", "low") and entry.get("quota_tight") is not True
+        ]
+        others = [entry for entry in qualified if entry not in cheap]
+        audit.append(
+            "budget=low: qualified free/low-cost candidates with quota_tight!=true are prioritized "
+            "ahead of high-cost or quota-tight candidates"
+        )
+        if not cheap:
+            audit.append("budget=low: no candidate carries a free/low cost signal; cost ordering is neutral")
+        return cheap + others + below_floor
+
+    if budget == "balanced" and complexity in ("low", "medium"):
+        non_tight = [entry for entry in qualified if entry.get("quota_tight") is not True]
+        best_non_tight = max(
+            (entry.get("capability_score") or 0.0 for entry in non_tight),
+            default=None,
+        )
+        if best_non_tight is None:
+            audit.append("budget=balanced: quota guard inactive (no non-quota-tight qualified candidate)")
+            return entries
+        protected = [
+            entry for entry in qualified
+            if entry.get("quota_tight") is True
+            and (entry.get("capability_score") or 0.0) >= best_non_tight * 0.95
+        ]
+        if protected:
+            remaining = [entry for entry in qualified if entry not in protected]
+            audit.append(
+                "budget=balanced: quota guard demotes quota_tight candidates within 5% "
+                "of the best non-quota-tight candidate"
+            )
+            return remaining + protected + below_floor
+        audit.append("budget=balanced: quota guard inactive (no near-tie quota_tight candidate)")
+    return entries
+
+
+
+
 def recommend_models(
     cache: dict[str, Any],
     candidates: list[dict[str, Any]] | None = None,
@@ -1288,16 +2108,26 @@ def recommend_models(
     preference: str = "balanced",
     complexity: str = "medium",
     explicit_category: str | None = None,
+    budget: str = "balanced",
+    preferences: dict[str, Any] | None = None,
+    prefs_file: Path | str | None = None,
+    current_model: str | None = None,
+    session_depth: str = "fresh",
+    candidate_note: str | None = None,
 ) -> dict[str, Any]:
     """Deterministically select primary and runner-up models with full audit trail."""
     pref = preference if preference in QUALITY_BANDS else "balanced"
     comp = complexity if (complexity, pref) in EFFORT_TARGETS else "medium"
     target_effort = EFFORT_TARGETS[(comp, pref)]
+    budget_mode = budget if budget in ("low", "balanced", "unlimited") else "balanced"
+    depth = session_depth if session_depth in ("fresh", "moderate", "deep") else "fresh"
 
     profile = TASK_DOMAIN_PROFILES.get(task_domain, TASK_DOMAIN_PROFILES["reasoning"])
     aa_block = cache.get("artificial_analysis") or {}
     aa_models = aa_block.get("models") or []
     lm_boards = (cache.get("lmarena") or {}).get("leaderboards") or {}
+    public_block = cache.get("public_coding") or {}
+    public_models = public_block.get("models") if isinstance(public_block.get("models"), list) else []
 
     aa_metric, aa_match, aa_origin = _select_aa_metric(aa_models, profile, aa_block.get("intelligence_index_evaluations"))
     lm_cat, lm_match = _select_lmarena_category(lm_boards, profile, explicit_category=explicit_category)
@@ -1313,14 +2143,36 @@ def recommend_models(
         f"metric={aa_metric} [{aa_match}] origin={aa_origin}",
         f"lmarena_category={lm_cat} [{lm_match}]",
         f"target_effort={target_effort} (complexity={comp}, preference={pref})",
+        f"budget={budget_mode}",
     ]
+    if public_models:
+        audit.append(
+            f"public_coding=available suite={public_block.get('suite')} models={len(public_models)}"
+        )
+    if candidate_note:
+        audit.append(f"candidate_note={candidate_note}")
+    if preferences is None and prefs_file is not None:
+        preferences, prefs_error = load_preferences_file(prefs_file)
+        if prefs_error:
+            audit.append(f"prefs_file_error: {prefs_error}")
 
+    # Where the candidate list comes from decides whether the result may be read
+    # as "a model you can switch to":
+    #   "candidates"  — a verified catalogue the user actually has. The only
+    #                   source the product path may recommend from.
+    #   "query"       — an explicit leaderboard lookup by name. A leaderboard
+    #                   query, not a statement about what the user can call.
+    #   "leaderboard" — no candidates at all: the whole leaderboard is explored.
+    #                   Also a leaderboard query, never a product recommendation.
+    # An explicitly empty candidate list stays empty; it never falls back.
     if candidates is not None:
         cand_list = candidates
         has_metadata = True
+        candidate_source = "candidates"
     elif queries:
         cand_list = [{"id": q, "display_name": q, "aliases": [], "reasoning_levels": None} for q in queries]
         has_metadata = False
+        candidate_source = "query"
     else:
         seen_canons: set[str] = set()
         cand_list = []
@@ -1331,6 +2183,7 @@ def recommend_models(
                 seen_canons.add(canon)
                 cand_list.append({"id": str(m.get("slug") or name), "display_name": name, "aliases": [], "reasoning_levels": None})
         has_metadata = False
+        candidate_source = "leaderboard"
 
     # Group AA models by base canon for variant selection
     aa_by_canon: dict[str, list[dict[str, Any]]] = {}
@@ -1341,9 +2194,11 @@ def recommend_models(
 
     lm_cats_for_primary = [lm_cat] if lm_cat else ordered_cats
     ranked_aa: list[dict[str, Any]] = []
+    public_candidates: list[dict[str, Any]] = []
     lm_only_candidates: list[dict[str, Any]] = []
     unranked: list[dict[str, Any]] = []
     all_lm_entries: list[dict[str, Any]] = []
+    candidate_names: dict[str, list[str]] = {}
 
     for cand in cand_list:
         cid = str(cand.get("id") or "").strip()
@@ -1352,7 +2207,15 @@ def recommend_models(
             s for s in [cid, dname, *(cand.get("aliases") or [])]
             if isinstance(s, str) and s.strip()
         ]))
-        effort, effort_source = _clamp_effort(target_effort, cand.get("reasoning_levels"), has_metadata)
+        candidate_names[cid] = q_strings
+        levels = cand.get("reasoning_levels")
+        if has_metadata and (cand.get("reasoning_levels_inferred") is True or not levels):
+            effort = target_effort if levels and any(str(level).strip().lower() in EFFORT_LADDER
+                                                     for level in levels) else None
+            effort_source = "target_unverified"
+            audit.append(f"candidate={cid} effort={effort} (target_unverified; no verified local tier)")
+        else:
+            effort, effort_source = _clamp_effort(target_effort, levels, has_metadata)
 
         best_aa: tuple[int, int, str, str, dict[str, Any]] | None = None
         for q_idx, q in enumerate(q_strings):
@@ -1365,6 +2228,7 @@ def recommend_models(
 
         lm_hit = _best_lm_hit_for_queries(q_strings, lm_boards, lm_cats_for_primary)
         lm_any = lm_hit or _best_lm_hit_for_queries(q_strings, lm_boards, ordered_cats)
+        public_hit = _best_public_hit_for_queries(q_strings, public_models)
         if lm_hit:
             all_lm_entries.append({"id": cid, "display_name": dname, "lmarena": lm_hit})
 
@@ -1372,9 +2236,13 @@ def recommend_models(
             _, _, match_kind, _, matched_model = best_aa
             base_canon = _parse_model_identity(str(matched_model.get("name") or matched_model.get("slug") or ""))["canon"]
             group = aa_by_canon.get(base_canon) or [matched_model]
-            chosen = _select_variant_row(group, effort)
+            unverified = has_metadata and effort_source == "target_unverified"
+            chosen = _select_variant_row(group, None if unverified else effort)
+            if unverified and _model_variants(chosen):
+                audit.append(f"candidate={cid} AA variant is benchmark evidence only, not a verified local tier")
             cap = _get_aa_metric_value(chosen, aa_metric) if aa_metric else None
             if cap is not None:
+                cost_tier, quota_tight = _candidate_cost_signal(cand, chosen)
                 entry = {
                     "id": cid,
                     "display_name": dname,
@@ -1388,8 +2256,12 @@ def recommend_models(
                     "reasoning_effort": effort,
                     "effort_source": effort_source,
                     "lmarena": lm_hit,
+                    "cost_tier": cost_tier,
+                    "quota_tight": quota_tight,
                     "_base_canon": base_canon,
                 }
+                if public_hit is not None:
+                    entry["public_coding"] = public_hit
                 ranked_aa.append(entry)
                 audit.append(
                     f"candidate={cid} matched_aa='{chosen.get('name')}' [{match_kind}] "
@@ -1397,6 +2269,26 @@ def recommend_models(
                 )
                 continue
 
+        cost_tier, quota_tight = _candidate_cost_signal(cand, None)
+        if public_hit is not None and task_domain in PUBLIC_CODING_DOMAINS:
+            public_candidates.append({
+                "id": cid,
+                "display_name": dname,
+                "matched_aa_name": None,
+                "match_type": None,
+                "primary_metric": public_hit.get("suite"),
+                "capability_score": public_hit.get("score"),
+                "intelligence_index": None,
+                "output_tok_s": None,
+                "ttft_s": None,
+                "reasoning_effort": effort,
+                "effort_source": effort_source,
+                "lmarena": lm_any,
+                "public_coding": public_hit,
+                "cost_tier": cost_tier,
+                "quota_tight": quota_tight,
+                "_base_canon": _parse_model_identity(dname)["canon"],
+            })
         if lm_any is not None:
             lm_only_candidates.append({
                 "id": cid,
@@ -1411,6 +2303,8 @@ def recommend_models(
                 "reasoning_effort": effort,
                 "effort_source": effort_source,
                 "lmarena": lm_any,
+                "cost_tier": cost_tier,
+                "quota_tight": quota_tight,
                 "_base_canon": _parse_model_identity(dname)["canon"],
             })
         unranked.append({
@@ -1424,6 +2318,72 @@ def recommend_models(
             return None
         return {k: v for k, v in item.items() if not k.startswith("_")}
 
+    user_experience_notes = _matching_user_experience_notes(preferences, candidate_names)
+
+    if not ranked_aa and public_candidates:
+        public_candidates.sort(key=lambda e: e["display_name"].lower())
+        public_candidates.sort(
+            key=lambda e: (
+                e["capability_score"] if isinstance(e["capability_score"], (int, float)) else -1.0,
+                -(
+                    e["lmarena"].get("rank")
+                    if isinstance(e.get("lmarena"), dict) and isinstance(e["lmarena"].get("rank"), (int, float))
+                    else 999999
+                ),
+            ),
+            reverse=True,
+        )
+        top_public = public_candidates[0]["capability_score"] or 0.0
+        floor_public = round(max(40.0, top_public * QUALITY_BANDS[pref]), 4)
+        audit.append(f"floor={floor_public:.2f} ({pref}, top={top_public:.2f})")
+        audit.append(
+            f"basis=public_coding_fallback (AA unavailable; ranked by public coding evidence "
+            f"suite={public_block.get('suite')})"
+        )
+
+        arbitrated_by: str | None = None
+        if len(public_candidates) >= 2 and public_candidates[0]["capability_score"] >= floor_public:
+            a = public_candidates[0]["capability_score"]
+            b = public_candidates[1]["capability_score"]
+            if a >= b > 0 and (a - b) / a <= 0.02:
+                lm0, lm1 = public_candidates[0].get("lmarena"), public_candidates[1].get("lmarena")
+                r0 = lm0.get("rank") if isinstance(lm0, dict) else None
+                r1 = lm1.get("rank") if isinstance(lm1, dict) else None
+                if isinstance(r0, (int, float)) and isinstance(r1, (int, float)) and r1 < r0:
+                    public_candidates[0], public_candidates[1] = public_candidates[1], public_candidates[0]
+                    arbitrated_by = "lmarena_near_tie"
+                    audit.append(
+                        f"near_tie_arbitration: swapped via LMArena ({public_candidates[0]['id']} rank {r1} < {public_candidates[1]['id']} rank {r0})"
+                    )
+        public_candidates = _apply_budget_ordering(
+            public_candidates, budget_mode, comp, floor_public, audit
+        )
+        primary = public_candidates[0]
+        runner_up = next(
+            (e for e in public_candidates[1:] if e["_base_canon"] != primary["_base_canon"]),
+            None,
+        )
+        return {
+            "basis": "public_coding_fallback",
+            "candidate_source": candidate_source,
+            "candidate_note": candidate_note,
+            "preference": pref,
+            "complexity": comp,
+            "quality_floor": floor_public,
+            "primary": _strip_internal(primary),
+            "runner_up": _strip_internal(runner_up),
+            "unranked_candidates": unranked,
+            "arbitrated_by": arbitrated_by,
+            "divergence_note": None,
+            "budget": budget_mode,
+            "user_experience_notes": user_experience_notes,
+            "switch_decision": _recommendation_switch_decision(
+                candidate_source, current_model, primary, public_candidates,
+                floor_public, pref, comp, depth,
+            ),
+            "audit_trail": audit,
+        }
+
     if not ranked_aa:
         if lm_only_candidates:
             lm_only_candidates.sort(key=lambda e: (
@@ -1435,6 +2395,8 @@ def recommend_models(
             audit.append("basis=lmarena_only (no AA capability scores matched)")
             return {
                 "basis": "lmarena_only",
+                "candidate_source": candidate_source,
+                "candidate_note": candidate_note,
                 "preference": pref,
                 "complexity": comp,
                 "quality_floor": None,
@@ -1443,11 +2405,19 @@ def recommend_models(
                 "unranked_candidates": unranked,
                 "arbitrated_by": None,
                 "divergence_note": None,
+                "budget": budget_mode,
+                "user_experience_notes": user_experience_notes,
+                "switch_decision": _recommendation_switch_decision(
+                    candidate_source, current_model, primary, lm_only_candidates,
+                    None, pref, comp, depth,
+                ),
                 "audit_trail": audit,
             }
         audit.append("basis=none (no AA or LMArena evidence matched)")
         return {
             "basis": "none",
+            "candidate_source": candidate_source,
+            "candidate_note": candidate_note,
             "preference": pref,
             "complexity": comp,
             "quality_floor": None,
@@ -1456,6 +2426,11 @@ def recommend_models(
             "unranked_candidates": unranked,
             "arbitrated_by": None,
             "divergence_note": None,
+            "budget": budget_mode,
+            "user_experience_notes": user_experience_notes,
+            "switch_decision": _recommendation_switch_decision(
+                candidate_source, current_model, None, [], None, pref, comp, depth
+            ),
             "error": "No Artificial Analysis or LMArena benchmark evidence matched the candidates.",
             "audit_trail": audit,
         }
@@ -1506,6 +2481,7 @@ def recommend_models(
     else:
         audit.append("near_tie_arbitration: skipped (speed-primary ordering)")
 
+    ranked_aa = _apply_budget_ordering(ranked_aa, budget_mode, comp, floor, audit)
     primary = ranked_aa[0]
     runner_up = next((e for e in ranked_aa[1:] if e["_base_canon"] != primary["_base_canon"]), None)
 
@@ -1540,6 +2516,8 @@ def recommend_models(
 
     return {
         "basis": "aa_primary",
+        "candidate_source": candidate_source,
+        "candidate_note": candidate_note,
         "preference": pref,
         "complexity": comp,
         "quality_floor": floor,
@@ -1548,6 +2526,11 @@ def recommend_models(
         "unranked_candidates": unranked,
         "arbitrated_by": arbitrated_by,
         "divergence_note": divergence_note,
+        "budget": budget_mode,
+        "user_experience_notes": user_experience_notes,
+        "switch_decision": _recommendation_switch_decision(
+            candidate_source, current_model, primary, ranked_aa, floor, pref, comp, depth
+        ),
         "audit_trail": audit,
     }
 
@@ -1653,13 +2636,22 @@ def run_fetch(
     candidates: list[dict[str, Any]] | None = None,
     recommend: bool = False,
     timeout: float = 8.0,
+    public_ttl_hours: float | None = None,
+    include_public_coding: bool = False,
+    budget: str = "balanced",
+    preferences: dict[str, Any] | None = None,
+    prefs_file: Path | str | None = None,
+    current_model: str | None = None,
+    session_depth: str = "fresh",
+    candidate_note: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch/refresh AA + LMArena evidence with per-source and per-category TTLs."""
+    """Fetch/refresh AA + LMArena + public coding evidence with per-source TTLs."""
     cpath = _cache_path(home, cache_file)
     existing = load_cache(cpath)
 
     aa_ttl = aa_ttl_hours if aa_ttl_hours is not None else ttl_hours
     lm_ttl = lmarena_ttl_hours if lmarena_ttl_hours is not None else ttl_hours
+    public_ttl = public_ttl_hours if public_ttl_hours is not None else ttl_hours
 
     aa_age = _source_age_hours(existing, "artificial_analysis")
     lm_age = _source_age_hours(existing, "lmarena")
@@ -1667,6 +2659,18 @@ def run_fetch(
 
     fetch_cats = list(dict.fromkeys(categories if categories is not None else _resolve_fetch_categories(task_domain, explicit_category)))
     lm_block = _source_block(existing, "lmarena")
+    public_block = _source_block(existing, "public_coding")
+    public_age = _ts_age_hours(public_block.get("fetched_at"))
+    public_block_status = str(public_block.get("status") or "")
+    public_has_models = bool(public_block.get("models"))
+    # A failed public fetch is only a 1-hour negative cache; successful data uses
+    # the full --public-ttl-hours so one transient outage cannot poison the TTL.
+    public_ttl_effective = (
+        public_ttl
+        if (public_has_models and public_block_status != "error") or not public_block
+        else min(1.0, public_ttl)
+    )
+    public_fresh = public_age is not None and public_age <= public_ttl_effective
     top_ts = existing.get("fetched_at") if isinstance(existing, dict) else None
 
     if cache_only:
@@ -1694,6 +2698,7 @@ def run_fetch(
         "fetched_at": (existing.get("fetched_at") if isinstance(existing, dict) else None),
         "artificial_analysis": _source_block(existing, "artificial_analysis"),
         "lmarena": dict(lm_block),
+        "public_coding": dict(public_block),
     }
 
     if need_aa:
@@ -1718,6 +2723,57 @@ def run_fetch(
             "ttl_hours": aa_ttl,
             "age_hours": aa_age,
             "mode": "cache_only" if cache_only else ("cache_hit" if aa_fresh else "no_cache"),
+        }
+
+    aa_active_block = merged.get("artificial_analysis") or {}
+    aa_active_models = aa_active_block.get("models") or []
+    aa_status = sources_status["artificial_analysis"].get("status")
+    aa_unavailable = aa_status in ("skipped_no_api_key", "error") or not aa_active_models
+    public_domain_eligible = task_domain in PUBLIC_CODING_DOMAINS or include_public_coding
+    need_public = (
+        not cache_only
+        and public_domain_eligible
+        and (refresh or not public_fresh)
+        and (include_public_coding or aa_unavailable)
+    )
+
+    if need_public:
+        public_res = fetch_public_coding_benchmarks(timeout=timeout)
+        public_res["fetched_at"] = _utcnow().isoformat()
+        merged["public_coding"] = public_res
+        public_ttl_effective = (
+            public_ttl
+            if public_res["status"] == "ok" and public_res.get("models")
+            else min(1.0, public_ttl)
+        )
+        sources_status["public_coding"] = {
+            "status": public_res["status"],
+            "error": public_res.get("error"),
+            "source_url": public_res.get("source_url"),
+            "suite": public_res.get("suite"),
+            "models": len(public_res.get("models") or []),
+            "refreshed": bool(public_res.get("models")),
+            "ttl_hours": public_ttl_effective,
+            "age_hours_before": public_age,
+        }
+        # Persist even a failed attempt as a 1-hour negative cache.
+        wrote_cache = True
+        if public_res.get("models"):
+            got_any_new_data = True
+    else:
+        sources_status["public_coding"] = {
+            "status": "cache_hit" if public_fresh else "skipped",
+            "ttl_hours": public_ttl_effective,
+            "age_hours": public_age,
+            "mode": "cache_only" if cache_only else ("cache_hit" if public_fresh else "no_cache"),
+            "suite": public_block.get("suite"),
+            "models": len(public_block.get("models") or []),
+            "reason": (
+                "cache_only" if cache_only
+                else "not_applicable_domain" if not public_domain_eligible
+                else "aa_available" if not aa_unavailable and not include_public_coding
+                else "fresh_cache"
+            ),
         }
 
     if need_lm:
@@ -1836,6 +2892,14 @@ def run_fetch(
                 "categories": lm_cat_freshness,
                 "missing_or_stale_categories": [c for c in fetch_cats if not lm_cat_freshness[c]["fresh"]],
             },
+            "public_coding": {
+                "age_hours": _ts_age_hours(_source_block(active_cache, "public_coding").get("fetched_at")),
+                "fetched_at": _source_block(active_cache, "public_coding").get("fetched_at"),
+                "ttl_hours": public_ttl_effective,
+                "status": _source_block(active_cache, "public_coding").get("status"),
+                "suite": _source_block(active_cache, "public_coding").get("suite"),
+                "models": len(_source_block(active_cache, "public_coding").get("models") or []),
+            },
         },
         "sources": sources_status,
         "results": filtered,
@@ -1849,6 +2913,12 @@ def run_fetch(
             preference=preference,
             complexity=complexity,
             explicit_category=explicit_category,
+            budget=budget,
+            preferences=preferences,
+            prefs_file=prefs_file,
+            current_model=current_model,
+            session_depth=session_depth,
+            candidate_note=candidate_note,
         )
     return out
 
@@ -1856,7 +2926,7 @@ def run_fetch(
 def main(argv: list[str] | None = None) -> int:
     _configure_std_streams()
     domain_choices = sorted(TASK_DOMAIN_PROFILES.keys())
-    parser = argparse.ArgumentParser(description="Fetch and query AA-primary & LMArena-secondary benchmarks.")
+    parser = argparse.ArgumentParser(description="Fetch and query AA-primary, LMArena-secondary & key-free public coding benchmarks.")
     parser.add_argument("--home", default=None, help="Override home directory (primarily for tests)")
     parser.add_argument("--cache-file", default=None, help="Explicit path to leaderboard cache JSON")
     parser.add_argument("--refresh", action="store_true", help="Force live fetch regardless of cache TTL")
@@ -1864,6 +2934,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ttl-hours", type=float, default=DEFAULT_TTL_HOURS, help="Default cache freshness TTL in hours")
     parser.add_argument("--aa-ttl-hours", type=float, default=None, help="Override TTL for the Artificial Analysis block")
     parser.add_argument("--lmarena-ttl-hours", type=float, default=None, help="Override TTL for the LMArena block")
+    parser.add_argument("--public-ttl-hours", type=float, default=None, help="Override TTL for the key-free public coding block")
+    parser.add_argument("--include-public-coding", action="store_true", help="Fetch key-free public coding evidence even when AA data is available")
     parser.add_argument("--task-domain", default=None, choices=domain_choices, help="Task domain for AA & LMArena category alignment (overrides --task inference)")
     parser.add_argument("--task", default=None, help="Free-form task description used to infer the task domain")
     parser.add_argument("--aa-endpoint", default="auto", choices=["auto", "full", "free"], help="AA models endpoint: auto probes full then /free")
@@ -1875,6 +2947,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--candidates-json", default=None, help="Path to candidate models JSON (or '-' for stdin)")
     parser.add_argument("--preference", default=None, choices=["balanced", "quality", "fast"], help="Selection preference for deterministic recommendation")
     parser.add_argument("--complexity", default=None, choices=["low", "medium", "high", "frontier"], help="Task complexity for deterministic recommendation")
+    parser.add_argument("--budget", default=None, choices=["low", "balanced", "unlimited"], help="Cost/quota constraint (default: balanced)")
+    parser.add_argument("--prefs-file", default=None, help="Path to a preferences JSON file for user experience notes")
+    parser.add_argument("--use-prefs", action="store_true", help="Read ~/.agents/guide/preferences.json for user experience notes")
+    parser.add_argument("--current-model", default=None, help="Current model id/name for the stay-vs-switch decision")
+    parser.add_argument("--session-depth", default=None, choices=["fresh", "moderate", "deep"], help="Conversation depth for switch thresholds (default: fresh)")
     parser.add_argument("--timeout", type=float, default=8.0, help="Per-request HTTP timeout in seconds")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
@@ -1882,19 +2959,42 @@ def main(argv: list[str] | None = None) -> int:
     home = Path(args.home).expanduser() if args.home else Path.home()
     cfile = Path(args.cache_file).expanduser() if args.cache_file else None
 
+    preferences: dict[str, Any] | None = None
+    prefs_path: Path | None = None
+    prefs_required = False
+    if args.prefs_file is not None:
+        prefs_path = Path(args.prefs_file).expanduser()
+        prefs_required = True
+    elif args.use_prefs:
+        prefs_path = home / ".agents" / "guide" / "preferences.json"
+    if prefs_path is not None:
+        preferences, prefs_error = load_preferences_file(prefs_path)
+        if prefs_error and prefs_required:
+            print(prefs_error, file=sys.stderr)
+            return 2
+        if prefs_error and args.prefs_file is not None:
+            print(prefs_error, file=sys.stderr)
+
+
     candidates: list[dict[str, Any]] | None = None
+    candidate_note: str | None = None
     if args.candidates_json is not None:
         try:
             if args.candidates_json == "-":
                 raw_cand = sys.stdin.buffer.read().decode("utf-8", errors="replace")
             else:
                 raw_cand = Path(args.candidates_json).read_text(encoding="utf-8", errors="replace")
-            candidates = _parse_candidates_json(raw_cand)
+            parsed_candidates = _parse_candidates_payload(raw_cand)
+            candidates = parsed_candidates["candidates"]
+            candidate_note = parsed_candidates.get("candidate_note")
         except (OSError, json.JSONDecodeError, ValueError) as exc:
             print(f"Invalid --candidates-json: {exc}", file=sys.stderr)
             return 2
 
-    recommend_flag = any(x is not None for x in (args.candidates_json, args.preference, args.complexity))
+    recommend_flag = any(
+        x is not None
+        for x in (args.candidates_json, args.preference, args.complexity, args.budget, args.current_model, args.session_depth)
+    )
 
     inference: dict[str, Any] | None = None
     task_domain = args.task_domain
@@ -1913,6 +3013,7 @@ def main(argv: list[str] | None = None) -> int:
         ttl_hours=args.ttl_hours,
         aa_ttl_hours=args.aa_ttl_hours,
         lmarena_ttl_hours=args.lmarena_ttl_hours,
+        public_ttl_hours=args.public_ttl_hours,
         task_domain=task_domain,
         explicit_category=args.category,
         queries=args.query,
@@ -1923,6 +3024,12 @@ def main(argv: list[str] | None = None) -> int:
         candidates=candidates,
         recommend=recommend_flag,
         timeout=args.timeout,
+        include_public_coding=args.include_public_coding,
+        budget=args.budget or "balanced",
+        preferences=preferences,
+        current_model=args.current_model,
+        session_depth=args.session_depth or "fresh",
+        candidate_note=candidate_note,
     )
 
     if inference:

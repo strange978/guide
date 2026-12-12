@@ -1,0 +1,35 @@
+{
+  "fetched_at": "2026-01-01T00:00:00Z",
+  "artificial_analysis": {
+    "status": "ok",
+    "fetched_at": "2026-01-01T00:00:00Z",
+    "models": [
+      {
+        "name": "Smoke Current",
+        "slug": "m1",
+        "evaluations": {
+          "coding": 60.0,
+          "artificial_analysis_intelligence_index": 60.0
+        }
+      },
+      {
+        "name": "Smoke Better",
+        "slug": "m2",
+        "evaluations": {
+          "coding": 90.0,
+          "artificial_analysis_intelligence_index": 90.0
+        }
+      }
+    ]
+  },
+  "lmarena": {
+    "status": "ok",
+    "fetched_at": "2026-01-01T00:00:00Z",
+    "leaderboards": {}
+  },
+  "public_coding": {
+    "status": "skipped",
+    "fetched_at": "2026-01-01T00:00:00Z",
+    "models": []
+  }
+}
